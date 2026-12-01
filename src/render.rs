@@ -62,6 +62,8 @@ pub struct Row {
     /// A change being animated: the values before it (5h, week, Fable) and progress 0 to 1.
     pub roll: Option<([Option<f64>; 3], f32)>,
     pub stale: bool,
+    /// Local reset time drawn after each value (5h, week, Fable), e.g. "15:00".
+    pub resets: [Option<String>; 3],
 }
 
 /// Most accounts that fit in one column.
@@ -104,6 +106,8 @@ pub struct Model {
     pub hide_fable: bool,
     /// Accounts stacked per column (1 to MAX_ROWS_PER_COLUMN); more start a new column.
     pub rows_per_col: usize,
+    /// Peak-hours tag at the end: Some(true) "Peak", Some(false) "Off-peak", None hidden.
+    pub peak: Option<bool>,
 }
 
 pub struct Frame {
@@ -213,7 +217,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
     let s = |v: f32| (v * scale).round() as i32;
     // Vertical lines are sized as on a 32 px tall taskbar.
     let mut h = if vertical { s(32.0) } else { h };
-    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false }];
+    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false, resets: [None, None, None] }];
     let rows: &[Row] = if m.rows.is_empty() { &empty } else { &m.rows };
     // Vertical: every account in one column, one line per limit.
     let rows_per_col = if vertical { rows.len() } else { m.rows_per_col.clamp(1, MAX_ROWS_PER_COLUMN) };
@@ -293,6 +297,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         let icon = if m.hide_icon { 0 } else { s(m.icon_size as f32).min(h) };
         let gap_icon = if m.hide_icon { 0 } else { s(7.0) };
         let gap_lv = if m.hide_labels { 0 } else { s(5.0) };
+        let gap_reset = s(5.0);
         let gap_div = s(10.0);
         let div_w = s(1.0).max(1);
         let pad_r = s(4.0);
@@ -338,6 +343,21 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                     value_w[g] = value_w[g].max(measure(&v[g], if inside { f_small } else { f_value }));
                 }
             }
+            // Reset times after the values (horizontal only: a vertical bar is too narrow).
+            let resets: Vec<Vec<Option<Vec<u16>>>> = col
+                .iter()
+                .map(|r| ids.iter().map(|&k| if vertical { None } else { r.resets[k].as_deref().map(enc) }).collect())
+                .collect();
+            let mut reset_w = vec![0; groups];
+            for rs in &resets {
+                for g in 0..groups {
+                    if let Some(t) = &rs[g] {
+                        reset_w[g] = reset_w[g].max(measure(t, f_label));
+                    }
+                }
+            }
+            // Gap before a reset time, or 0 when the group has none.
+            let reset_room = |g: usize| if reset_w[g] > 0 { gap_reset + reset_w[g] } else { 0 };
             let mut group_x = vec![pad_l; groups];
             let mut div_x = vec![0; groups];
             if vertical {
@@ -349,7 +369,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
             } else {
                 for g in 0..groups {
                     group_x[g] = x;
-                    x += label_w[g] + gap_lv + if inside { ring_d } else { ring_d + ring_gap + value_w[g] } + gap_div;
+                    x += label_w[g] + gap_lv + if inside { ring_d } else { ring_d + ring_gap + value_w[g] } + reset_room(g) + gap_div;
                     div_x[g] = x;
                     x += div_w;
                     if g + 1 < groups {
@@ -357,7 +377,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                     }
                 }
             }
-            for (ri, (row, vals)) in col.iter().zip(&values).enumerate() {
+            for (ri, ((row, vals), rs)) in col.iter().zip(&values).zip(&resets).enumerate() {
                 let (y0, y1) = row_band(ri);
                 // Eased progress of a rolling change (ease in-out cubic) and its speed, for the blur.
                 let (p, speed) = match row.roll {
@@ -384,6 +404,10 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                         dividers.push(Divider { x0: div_x[g], x1: div_x[g] + div_w, y0: dy.max(0), y1: (dy + div_h).min(h) });
                     }
                     let content_x = group_x[g] + label_w[g] + gap_lv;
+                    if let Some(t) = &rs[g] {
+                        let rx = content_x + if inside { ring_d } else { ring_d + ring_gap + value_w[g] } + gap_reset;
+                        segs.push(Seg { text: t.clone(), bold: false, small: false, x: rx, w: measure(t, f_label), y0, y1, color: dim(row.stale, pal.label), blur: 0, slack: s(2.0) });
+                    }
                     let color = value_color(val, &pal);
                     if m.rings {
                         // The ring shows the same quantity as the number.
@@ -461,6 +485,23 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
             }
             if ci + 1 < columns.len() {
                 x += gap_div;
+            }
+        }
+        // Peak-hours tag: its own group at the end, across the full height.
+        if let Some(peak) = m.peak {
+            let t = enc(if peak { "Peak" } else { "Off-peak" });
+            let color = if peak { pal.warn } else { pal.label };
+            let pw = measure(&t, f_value);
+            if vertical {
+                hlines.push(y + gap_div / 2);
+                y += gap_div + line_h;
+                segs.push(Seg { text: t, bold: true, small: false, x: pad_l, w: pw, y0: y - line_h, y1: y, color, blur: 0, slack: s(2.0) });
+                x = x.max(pad_l + pw);
+            } else {
+                x += gap_div;
+                segs.push(Seg { text: t, bold: true, small: false, x, w: pw, y0: 0, y1: h, color, blur: 0, slack: s(2.0) });
+                // Last item: no divider after it, the same margin as before the icon.
+                x += pw + pad_l - pad_r;
             }
         }
         let w = if vertical { x + pad_l } else { x + pad_r };

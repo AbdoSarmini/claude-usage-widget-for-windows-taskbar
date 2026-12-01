@@ -2,6 +2,7 @@
 
 mod api;
 mod http;
+mod peak;
 mod render;
 mod update;
 
@@ -61,6 +62,10 @@ const ID_RING_COLOR_ONLY: usize = 20;
 const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
+const ID_SHOW_RESETS: usize = 24; // reset times as clock times
+const ID_SHOW_PEAK: usize = 25;
+const ID_RESET_COUNTDOWN: usize = 26; // reset times as countdowns
+const ID_RESET_HIDE: usize = 27;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -115,8 +120,9 @@ struct RenderKey {
     dpi: u32,
     dark: bool,
     hover: bool,
-    /// Per account: rounded 5-hour %, weekly %, Fable %, stale.
-    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, Option<u32>)>,
+    /// Per account: rounded 5-hour %, weekly %, Fable %, stale, roll progress, reset times.
+    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, Option<u32>, [Option<String>; 3])>,
+    peak: Option<bool>,
     show_left: bool,
     font_size: u32,
     icon_size: u32,
@@ -206,6 +212,12 @@ struct State {
     hide_fable: bool,
     /// Accounts stacked in each column of the widget.
     rows_per_col: u32,
+    /// Draw each limit's reset time after its value.
+    show_resets: bool,
+    /// Reset times as "in 2h 10m" instead of "15:00".
+    reset_countdown: bool,
+    /// Draw the peak / off-peak tag.
+    show_peak: bool,
     /// Dev only: random usage instead of the API.
     fake_data: bool,
     /// Dev only: the tooltip shown while hovering a menu item.
@@ -227,7 +239,7 @@ thread_local! {
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
-        fake_data: false, menu_tip: null_mut(),
+        show_resets: false, reset_countdown: false, show_peak: false, fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
     });
 }
@@ -322,6 +334,9 @@ fn main() {
             s.hide_five = read_setting("HideFiveHour") == Some(1);
             s.hide_week = read_setting("HideWeekly") == Some(1);
             s.hide_fable = read_setting("HideFable") == Some(1);
+            s.show_resets = read_setting("ShowResetTimes") == Some(1);
+            s.reset_countdown = read_setting("ResetCountdown") == Some(1);
+            s.show_peak = read_setting("ShowPeak") == Some(1);
             s.fake_data = DEV && read_setting("FakeData") == Some(1);
             s.cswap = find_cswap();
             s.rows_per_col = read_setting("AccountsPerColumn")
@@ -492,9 +507,24 @@ fn ensure_widget() {
                             (t < 1.0).then_some(([pct(o.five_hour), pct(o.weekly), pct(o.fable)], t))
                         }),
                         stale: a.is_stale(),
+                        // Not drawn on vertical taskbars, so leave them out of the render key too.
+                        resets: if s.show_resets && !vertical {
+                            // Countdown ("in 2h 10m"), or the clock time: time only for
+                            // the 5-hour limit, day and time for weekly ones, in the Windows language.
+                            let n = now();
+                            let at = |l: Option<api::Limit>, with_day: bool| {
+                                l.and_then(|l| l.resets_at).filter(|&t| t > n).map(|t| {
+                                    if s.reset_countdown { format!("in {}", countdown(t - n)) } else { local_time(t, with_day) }
+                                })
+                            };
+                            [at(u.five_hour, false), at(u.weekly, true), at(u.fable, true)]
+                        } else {
+                            [None, None, None]
+                        },
                     }
                 })
                 .collect();
+            let peak = s.show_peak.then(|| peak::is_peak(now()));
             // Plans without a 5-hour limit (Ultra) report none: hide the group
             // on its own once every loaded account says so.
             let mut loaded = s.accounts.iter().filter_map(|a| a.usage).peekable();
@@ -509,9 +539,10 @@ fn ensure_widget() {
                     .iter()
                     .map(|r| {
                         let pct = |v: Option<f64>| v.map(|p| p.round() as i64);
-                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.roll.map(|(_, t)| (t * 1000.0) as u32))
+                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.roll.map(|(_, t)| (t * 1000.0) as u32), r.resets.clone())
                     })
                     .collect(),
+                peak,
                 show_left: s.show_left,
                 font_size: s.font_size,
                 icon_size: s.icon_size,
@@ -549,6 +580,7 @@ fn ensure_widget() {
                 hide_week: s.hide_week,
                 hide_fable: s.hide_fable,
                 rows_per_col: s.rows_per_col as usize,
+                peak,
             };
             let changed = s.rendered.as_ref() != Some(&key);
             (key, changed, model)
@@ -658,6 +690,23 @@ fn update_tooltip() {
 
 fn tooltip_text(s: &State) -> String {
     let mut out = String::from("Claude usage");
+    if s.show_peak {
+        let (on, next) = peak::status(now());
+        let (now_text, switch) = if on { ("Peak hours now", "ends") } else { ("Off-peak now", "peak starts") };
+        // The current or next peak window, in local time. A window never
+        // crosses a daylight saving change (those happen on Sunday nights).
+        let len = (peak::END_HOUR - peak::START_HOUR) * 3600;
+        let start = if on { next - len } else { next };
+        out += &format!(
+            "\n{now_text} · {switch} in {} ({})\nPeak: weekdays {}–{} AM Pacific ({}–{} your time), when 5-hour limits can drain faster.",
+            countdown(next - now()),
+            local_time(next, next - now() > 12 * 3600),
+            peak::START_HOUR,
+            peak::END_HOUR,
+            local_time(start, false),
+            local_time(start + len, false),
+        );
+    }
     let multi = s.accounts.len() > 1;
     let indent = if multi { "  " } else { "" };
     let line = |name: &str, l: Option<api::Limit>, with_day: bool| -> String {
@@ -1368,6 +1417,12 @@ unsafe fn show_menu() {
     AppendMenuW(custom, tick(ID_ROLL), ID_ROLL, w!("Roll numbers when they change"));
     AppendMenuW(custom, tick(ID_HIDE_LABELS), ID_HIDE_LABELS, w!("Hide labels"));
     AppendMenuW(custom, tick(ID_HIDE_PERCENT), ID_HIDE_PERCENT, w!("Hide % symbol"));
+    let resets = CreatePopupMenu();
+    AppendMenuW(resets, tick(ID_RESET_HIDE), ID_RESET_HIDE, w!("Hide"));
+    AppendMenuW(resets, tick(ID_SHOW_RESETS), ID_SHOW_RESETS, w!("Time (15:00)"));
+    AppendMenuW(resets, tick(ID_RESET_COUNTDOWN), ID_RESET_COUNTDOWN, w!("Countdown (in 2h 10m)"));
+    AppendMenuW(custom, MF_POPUP, resets as usize, w!("Reset times"));
+    AppendMenuW(custom, tick(ID_SHOW_PEAK), ID_SHOW_PEAK, w!("Show peak / off-peak hours"));
     let limits = CreatePopupMenu();
     AppendMenuW(limits, tick(ID_HIDE_FIVE), ID_HIDE_FIVE, w!("5-hour"));
     AppendMenuW(limits, tick(ID_HIDE_WEEK), ID_HIDE_WEEK, w!("Weekly"));
@@ -1482,6 +1537,10 @@ fn setting_checked(id: usize) -> Option<bool> {
     with(|s| {
         Some(match id {
             ID_SHOW_LEFT => s.show_left,
+            ID_SHOW_RESETS => s.show_resets && !s.reset_countdown,
+            ID_RESET_COUNTDOWN => s.show_resets && s.reset_countdown,
+            ID_RESET_HIDE => !s.show_resets,
+            ID_SHOW_PEAK => s.show_peak,
             ID_RINGS => s.rings,
             ID_RING_TEXT => s.ring_text,
             ID_RING_COLOR_ONLY => s.ring_color_only,
@@ -1529,6 +1588,30 @@ fn apply_setting(id: usize) -> bool {
             });
             write_setting("ShowRemaining", on as u32);
             ensure_widget();
+        }
+        id @ (ID_SHOW_RESETS | ID_RESET_COUNTDOWN | ID_RESET_HIDE) => {
+            let (show, countdown) = (id != ID_RESET_HIDE, id == ID_RESET_COUNTDOWN);
+            with(|s| {
+                s.show_resets = show;
+                // Hiding keeps the chosen style for when they are shown again.
+                if show {
+                    s.reset_countdown = countdown;
+                }
+            });
+            write_setting("ShowResetTimes", show as u32);
+            if show {
+                write_setting("ResetCountdown", countdown as u32);
+            }
+            ensure_widget();
+        }
+        ID_SHOW_PEAK => {
+            let on = with(|s| {
+                s.show_peak = !s.show_peak;
+                s.show_peak
+            });
+            write_setting("ShowPeak", on as u32);
+            ensure_widget();
+            update_tooltip();
         }
         ID_RINGS => {
             let on = with(|s| {
