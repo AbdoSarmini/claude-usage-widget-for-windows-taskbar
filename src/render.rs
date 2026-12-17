@@ -104,6 +104,10 @@ pub struct Model {
     pub hide_fable: bool,
     /// Accounts stacked per column (1 to MAX_ROWS_PER_COLUMN); more start a new column.
     pub rows_per_col: usize,
+    /// Paint this solid color behind everything instead of staying see-through.
+    /// Set while the taskbar's app buttons reach under the widget, so their
+    /// labels can't show through the numbers.
+    pub backdrop: Option<Rgba>,
 }
 
 pub struct Frame {
@@ -522,6 +526,11 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
 
         // Compose (premultiplied floats).
         let mut buf = vec![[0f32; 4]; n];
+        // Opaque backing, when the taskbar's buttons would otherwise show
+        // through. Full-bleed and square so nothing peeks at the corners.
+        if let Some(c) = m.backdrop {
+            buf.fill([c.2, c.1, c.0, 1.0]);
+        }
         let over = |buf: &mut [[f32; 4]], i: usize, c: Rgba, cov: f32| {
             let a = c.3 * cov;
             if a <= 0.0 {

@@ -115,6 +115,9 @@ struct RenderKey {
     dpi: u32,
     dark: bool,
     hover: bool,
+    /// Solid color painted behind everything, so the app buttons can't show
+    /// through the numbers.
+    backdrop: Option<render::Rgba>,
     /// Per account: rounded 5-hour %, weekly %, Fable %, stale.
     rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, Option<u32>)>,
     show_left: bool,
@@ -175,6 +178,10 @@ struct State {
     dark: bool,
     rendered: Option<RenderKey>,
     pos: (i32, i32, i32, i32),
+    /// The taskbar's own background color, read from the clear strip along the
+    /// bar's edge, and when it was last read.
+    taskbar_bg: Option<render::Rgba>,
+    bg_read: Option<Instant>,
     /// Seconds between usage fetches.
     interval: u32,
     /// Show what's left instead of what's used.
@@ -225,6 +232,7 @@ thread_local! {
         ctl: null_mut(), widget: null_mut(), tip: null_mut(), taskbar: null_mut(),
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
+        taskbar_bg: None, bg_read: None,
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
@@ -427,6 +435,27 @@ fn backoff_secs(interval: u32, rate_limited: u32) -> u32 {
 
 // ---------- widget ----------
 
+/// Reads the taskbar's background color off the screen, so the backdrop matches
+/// whatever theme, accent color or acrylic tint is in use. Two points a little
+/// apart have to agree, so an icon or a tooltip can't be taken for the bar.
+unsafe fn taskbar_color(p1: (i32, i32), p2: (i32, i32)) -> Option<render::Rgba> {
+    let dc = GetDC(null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let (a, b) = (GetPixel(dc, p1.0, p1.1), GetPixel(dc, p2.0, p2.1));
+    ReleaseDC(null_mut(), dc);
+    let chan = |c: u32, shift: u32| ((c >> shift) & 255) as i32;
+    if a == CLR_INVALID || b == CLR_INVALID
+        || (0..3).any(|i| (chan(a, i * 8) - chan(b, i * 8)).abs() > 8)
+    {
+        return None;
+    }
+    let f = |shift: u32| chan(a, shift) as f32 / 255.0;
+    // COLORREF is 0x00BBGGRR.
+    Some(render::Rgba(f(0), f(8), f(16), 1.0))
+}
+
 /// Creates the widget inside the taskbar if needed, positions it just left of
 /// the tray area, and redraws it when anything visible changed.
 fn ensure_widget() {
@@ -476,6 +505,62 @@ fn ensure_widget() {
         let dpi = GetDpiForWindow(taskbar).max(96);
         let scale = dpi as f32 / 96.0;
 
+        let gap = (2.0 * scale) as i32;
+        let on_left = with(|s| s.on_left);
+        // Where the widget sits, for a given size.
+        let place = |w: i32, wh: i32| -> (i32, i32, i32, i32) {
+            if vertical {
+                // Centered across the bar, above the tray, or at the top with "left side".
+                let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
+                (((h - w) / 2).max(0), y.max(0), w, wh)
+            } else {
+                // The left end is free on a centered taskbar (unless the Widgets button is on).
+                let x = if on_left { gap } else { tr.left - tb.left - w - gap };
+                (x.max(0), 0, w, h)
+            }
+        };
+
+        // The app buttons share this strip of the taskbar, and Windows gives
+        // the widget no way to ask how far along they reach: Windows 11 draws
+        // them in a XAML island spanning the whole bar, and the old rebar
+        // window that used to say is left behind hidden and meaningless. So
+        // the widget always paints the bar's own color behind itself. Over
+        // empty taskbar that changes nothing; over a button it hides the label
+        // that would otherwise show through the numbers.
+        //
+        // The color is read from the first rows along the bar's edge, which
+        // stay clear of the buttons even when one sits right under the widget,
+        // and beside the widget, so it doesn't read its own pixels back.
+        let (prev_w, prev_h) = with(|s| (s.pos.2, s.pos.3));
+        let due = with(|s| s.bg_read.map_or(true, |t| t.elapsed().as_secs() >= 2));
+        if prev_w > 0 && due {
+            let p = place(prev_w, prev_h);
+            let (l, t) = (tb.left + p.0, tb.top + p.1);
+            let edge = (h / 24).clamp(1, 2);
+            // Beside the widget by `off`, on whichever side is still on the bar.
+            let beside = |off: i32| {
+                if vertical {
+                    let y = if t - off > tb.top { t - off } else { t + p.3 + off };
+                    (tb.left + edge, y.clamp(tb.top, tb.bottom - 1))
+                } else {
+                    let x = if l - off > tb.left { l - off } else { l + p.2 + off };
+                    (x.clamp(tb.left, tb.right - 1), tb.top + edge)
+                }
+            };
+            if let Some(c) = taskbar_color(beside(10), beside(22)) {
+                with(|s| s.taskbar_bg = Some(c));
+            }
+            with(|s| s.bg_read = Some(Instant::now()));
+        }
+        // Until a reading lands, the stock taskbar grays.
+        let backdrop = Some(with(|s| {
+            s.taskbar_bg.unwrap_or(if s.dark {
+                render::Rgba(0.125, 0.125, 0.125, 1.0) // #202020
+            } else {
+                render::Rgba(0.953, 0.953, 0.953, 1.0) // #F3F3F3
+            })
+        }));
+
         let (key, needs_render, model) = with(|s| {
             let rows: Vec<render::Row> = s
                 .accounts
@@ -505,6 +590,7 @@ fn ensure_widget() {
                 dpi,
                 dark: s.dark,
                 hover: s.hover,
+                backdrop,
                 rows: rows
                     .iter()
                     .map(|r| {
@@ -533,6 +619,7 @@ fn ensure_widget() {
                 rows,
                 hover: s.hover,
                 dark: s.dark,
+                backdrop,
                 show_left: s.show_left,
                 font_size: s.font_size,
                 icon_size: s.icon_size,
@@ -563,17 +650,7 @@ fn ensure_widget() {
             with(|s| s.rendered = Some(key));
         }
 
-        let gap = (2.0 * scale) as i32;
-        let on_left = with(|s| s.on_left);
-        let pos = if vertical {
-            // Centered across the bar, above the tray, or at the top with "left side".
-            let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
-            (((h - w) / 2).max(0), y.max(0), w, wh)
-        } else {
-            // The left end is free on a centered taskbar (unless the Widgets button is on).
-            let x = if on_left { gap } else { tr.left - tb.left - w - gap };
-            (x.max(0), 0, w, h)
-        };
+        let pos = place(w, wh);
         let moved = with(|s| {
             let changed = s.pos != pos;
             s.pos = pos;
