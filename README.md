@@ -54,6 +54,7 @@ If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME
 
 | Problem | Fix |
 |---|---|
+| Yellow triangle | The numbers are older than your update interval. Hover to see why and, if rate limited, when it retries. |
 | Numbers dimmed, tooltip says to sign in | Run `claude` and sign in again. |
 | `–` instead of numbers | Check your internet, or hover for the error. |
 | Widget overlaps app icons | Make it narrower under **Customize** (hide labels or icon, smaller font). |

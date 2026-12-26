@@ -42,7 +42,8 @@ pub enum FetchError {
     NoLogin,
     /// Login rejected and could not be refreshed: user must sign in again.
     LoginExpired,
-    RateLimited,
+    /// Too many requests, with the server's `Retry-After` in seconds if it sent one.
+    RateLimited(Option<u64>),
     /// Another process is refreshing; try again shortly.
     Busy,
     Other(String),
@@ -53,7 +54,7 @@ impl FetchError {
         match self {
             FetchError::NoLogin => "No Claude Code login found. Run `claude` and sign in.".into(),
             FetchError::LoginExpired => "Login expired. Run `claude` and sign in again.".into(),
-            FetchError::RateLimited => "Rate limited, retrying later.".into(),
+            FetchError::RateLimited(_) => "Rate limited, retrying later.".into(),
             FetchError::Busy => "Login is being refreshed, retrying.".into(),
             FetchError::Other(s) => s.clone(),
         }
@@ -201,7 +202,7 @@ fn refresh(dir: &Path, rejected: Option<&str>) -> Result<String, FetchError> {
     match resp.status {
         200 => {}
         400 | 401 | 403 => return Err(FetchError::LoginExpired),
-        429 => return Err(FetchError::RateLimited),
+        429 => return Err(FetchError::RateLimited(resp.retry_after)),
         s => return Err(FetchError::Other(format!("Token refresh failed (HTTP {s})"))),
     }
     let r: Value = serde_json::from_slice(&resp.body)
@@ -295,7 +296,7 @@ pub fn fetch(dir: &Path) -> Result<Usage, FetchError> {
     match resp.status {
         200 => {}
         401 | 403 => return Err(FetchError::LoginExpired),
-        429 => return Err(FetchError::RateLimited),
+        429 => return Err(FetchError::RateLimited(resp.retry_after)),
         s => return Err(FetchError::Other(format!("Usage request failed (HTTP {s})"))),
     }
     let v: Value = serde_json::from_slice(&resp.body)
