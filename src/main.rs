@@ -88,6 +88,12 @@ const INTERVALS: [(u32, &str); 7] = [
     (1800, "30 minutes"),
 ];
 const DEFAULT_INTERVAL: u32 = 120;
+/// Numbers may be this much older than the interval before they count as outdated.
+const OUTDATED_GRACE_SECS: i64 = 60;
+/// Longest wait the backoff grows to on its own.
+const MAX_BACKOFF: u32 = 3600;
+/// Longest `Retry-After` honored.
+const MAX_RETRY_AFTER: u32 = 7200;
 
 /// Font size choices (pixels at 100% scaling, menu label).
 const FONT_SIZES: [(u32, &str); 6] = [
@@ -115,8 +121,8 @@ struct RenderKey {
     dpi: u32,
     dark: bool,
     hover: bool,
-    /// Per account: rounded 5-hour %, weekly %, Fable %, stale.
-    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, Option<u32>)>,
+    /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll.
+    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>)>,
     show_left: bool,
     font_size: u32,
     icon_size: u32,
@@ -148,18 +154,35 @@ struct Account {
     last_ok: Option<i64>,
     error: Option<String>,
     fetching: bool,
-    /// Rate-limit errors in a row; each one doubles the wait.
+    /// Rate-limit errors since the last successful fetch; each one doubles the wait.
     rate_limited: u32,
+    /// After a rate-limit error: when (unix seconds) the wait ends.
+    limited_until: Option<i64>,
 }
 
 impl Account {
     fn new(id: u32, dir: PathBuf) -> Account {
         let label = api::account_label(&dir);
-        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0 }
+        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0, limited_until: None }
     }
 
     fn is_stale(&self) -> bool {
         self.error.is_some() && self.last_ok.map_or(true, |t| now() - t > 600)
+    }
+
+    /// The numbers are older than the update interval allows, or couldn't be
+    /// loaded: shows the warning triangle. Waits for a fetch already under way
+    /// unless the last one failed.
+    fn is_outdated(&self, interval: u32) -> bool {
+        match self.last_ok {
+            None => self.error.is_some(),
+            Some(t) => (self.error.is_some() || !self.fetching) && now() - t > interval as i64 + OUTDATED_GRACE_SECS,
+        }
+    }
+
+    /// Seconds left of a rate-limit wait.
+    fn limit_left(&self) -> u32 {
+        self.limited_until.map_or(0, |t| (t - now()).clamp(0, MAX_RETRY_AFTER as i64) as u32)
     }
 }
 
@@ -388,22 +411,35 @@ fn on_result(res: FetchResult) {
         let a = s.accounts.iter_mut().find(|a| a.id == res.id)?;
         a.fetching = false;
         a.label = res.label;
-        let limited = matches!(res.r, Err(api::FetchError::RateLimited));
+        let mut wait = interval;
         match res.r {
             Ok(u) => {
                 a.prev = a.usage.filter(|_| roll).map(|old| (old, Instant::now()));
                 a.usage = Some(u);
                 a.last_ok = Some(now());
                 a.error = None;
+                a.rate_limited = 0;
+                a.limited_until = None;
+                if s.fake_data {
+                    wait = FAKE_DATA_SECS;
+                }
             }
-            Err(e) => a.error = Some(e.message()),
+            Err(api::FetchError::RateLimited(retry_after)) => {
+                // "Refresh now" during a wait doesn't make the wait grow.
+                if a.limit_left() == 0 {
+                    a.rate_limited += 1;
+                }
+                wait = backoff_secs(interval, a.rate_limited, retry_after);
+                let until = now() + wait as i64;
+                a.limited_until = Some(until);
+                a.error = Some(format!("Rate limited, retrying at {}.", local_time(until, false)));
+            }
+            Err(e) => {
+                // Not a rate limit, but one may still be running.
+                wait = wait.max(a.limit_left());
+                a.error = Some(e.message());
+            }
         }
-        if limited {
-            a.rate_limited += 1;
-        } else {
-            a.rate_limited = 0;
-        }
-        let wait = if s.fake_data { FAKE_DATA_SECS } else { backoff_secs(interval, a.rate_limited) };
         Some((s.ctl, wait))
     });
     if let Some((ctl, secs)) = next {
@@ -416,13 +452,12 @@ fn on_result(res: FetchResult) {
     update_tooltip();
 }
 
-/// Wait before the next fetch. Normally the user's interval. After rate-limit
-/// errors in a row it doubles each time, up to 10 minutes (never below the
-/// user's interval).
-fn backoff_secs(interval: u32, rate_limited: u32) -> u32 {
-    const MAX_BACKOFF: u32 = 600;
-    let grown = interval.saturating_mul(1 << rate_limited.min(10));
-    grown.min(MAX_BACKOFF).max(interval)
+/// Wait after a rate-limit error: the user's interval, doubled for each error,
+/// up to an hour. The server's `Retry-After` can only make it longer, as it is
+/// sometimes 0.
+fn backoff_secs(interval: u32, rate_limited: u32, retry_after: Option<u64>) -> u32 {
+    let grown = interval.saturating_mul(1 << rate_limited.min(10)).min(MAX_BACKOFF);
+    grown.max(retry_after.unwrap_or(0).min(MAX_RETRY_AFTER as u64) as u32)
 }
 
 // ---------- widget ----------
@@ -492,6 +527,7 @@ fn ensure_widget() {
                             (t < 1.0).then_some(([pct(o.five_hour), pct(o.weekly), pct(o.fable)], t))
                         }),
                         stale: a.is_stale(),
+                        outdated: a.is_outdated(s.interval),
                     }
                 })
                 .collect();
@@ -509,7 +545,7 @@ fn ensure_widget() {
                     .iter()
                     .map(|r| {
                         let pct = |v: Option<f64>| v.map(|p| p.round() as i64);
-                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.roll.map(|(_, t)| (t * 1000.0) as u32))
+                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.outdated, r.roll.map(|(_, t)| (t * 1000.0) as u32))
                     })
                     .collect(),
                 show_left: s.show_left,
@@ -1823,8 +1859,9 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_POWERBROADCAST => {
             if wp as u32 == PBT_APMRESUMEAUTOMATIC {
-                for id in with(|s| s.accounts.iter().map(|a| a.id).collect::<Vec<_>>()) {
-                    SetTimer(hwnd, T_FETCH_BASE + id as usize, 5000, None);
+                // Soon, once the network is back, but not before a rate-limit wait ends.
+                for (id, left) in with(|s| s.accounts.iter().map(|a| (a.id, a.limit_left())).collect::<Vec<_>>()) {
+                    SetTimer(hwnd, T_FETCH_BASE + id as usize, left.max(5) * 1000, None);
                 }
             }
             1
@@ -1882,5 +1919,80 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Account {
+        Account::new(0, PathBuf::from("none"))
+    }
+
+    #[test]
+    fn backoff() {
+        let waits = |interval| (1..=6).map(|n| backoff_secs(interval, n, None) / 60).collect::<Vec<_>>();
+        assert_eq!(waits(120), [4, 8, 16, 32, 60, 60]);
+        assert_eq!(waits(600), [20, 40, 60, 60, 60, 60]);
+        assert_eq!(waits(1800), [60; 6]);
+        assert_eq!(backoff_secs(1800, u32::MAX, None), MAX_BACKOFF);
+        // Retry-After is a minimum, and a huge one can't overflow the timer.
+        assert_eq!(backoff_secs(120, 1, Some(0)), 240);
+        assert_eq!(backoff_secs(120, 1, Some(5400)), 5400);
+        assert_eq!(backoff_secs(120, 1, Some(u64::MAX)), MAX_RETRY_AFTER);
+        assert!(MAX_RETRY_AFTER.checked_mul(1000).is_some_and(|ms| ms <= i32::MAX as u32));
+    }
+
+    #[test]
+    fn limit_left() {
+        let mut a = account();
+        assert_eq!(a.limit_left(), 0);
+        a.limited_until = Some(now() - 10);
+        assert_eq!(a.limit_left(), 0);
+        a.limited_until = Some(now() + 100);
+        assert!((99..=100).contains(&a.limit_left()));
+    }
+
+    /// Feeds results through `on_result`, as the fetch thread does.
+    #[test]
+    fn rate_limit_sequence() {
+        with(|s| s.accounts.push(account()));
+        let send = |r| {
+            on_result(FetchResult { id: 0, label: String::new(), r });
+            with(|s| (s.accounts[0].rate_limited, s.accounts[0].limit_left()))
+        };
+        let near = |(n, left): (u32, u32), want: (u32, u32)| {
+            assert!(n == want.0 && left <= want.1 && left + 2 >= want.1, "{n} {left}, wanted {want:?}")
+        };
+        let expire = || with(|s| s.accounts[0].limited_until = Some(now()));
+        near(send(Err(api::FetchError::RateLimited(None))), (1, 240));
+        assert!(with(|s| s.accounts[0].error.clone()).unwrap().starts_with("Rate limited, retrying at "));
+        // Again during the wait (Refresh now): no growth.
+        near(send(Err(api::FetchError::RateLimited(None))), (1, 240));
+        // Another error keeps both the count and the wait.
+        near(send(Err(api::FetchError::Busy)), (1, 240));
+        expire();
+        near(send(Err(api::FetchError::Other("offline".into()))), (1, 0));
+        near(send(Err(api::FetchError::RateLimited(Some(900)))), (2, 900));
+        near(send(Ok(api::Usage::default())), (0, 0));
+        assert!(with(|s| s.accounts[0].error.is_none()));
+    }
+
+    #[test]
+    fn outdated() {
+        let mut a = account();
+        a.fetching = true;
+        assert!(!a.is_outdated(120)); // still loading
+        a.fetching = false;
+        a.error = Some(String::new());
+        assert!(a.is_outdated(120)); // never loaded
+        a.last_ok = Some(now() - 150);
+        assert!(!a.is_outdated(120));
+        a.last_ok = Some(now() - 200);
+        assert!(a.is_outdated(120));
+        a.fetching = true; // retrying: the triangle stays
+        assert!(a.is_outdated(120));
+        assert!(!a.is_outdated(1800)); // still fresh for a 30-minute interval
     }
 }
