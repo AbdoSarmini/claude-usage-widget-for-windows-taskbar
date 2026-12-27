@@ -2,6 +2,7 @@
 
 mod api;
 mod http;
+mod protocol;
 mod render;
 mod update;
 
@@ -31,6 +32,7 @@ use windows_sys::core::w;
 const WM_APP_RESULT: u32 = WM_APP + 1;
 const WM_APP_CSWAP: u32 = WM_APP + 2; // claude-swap finished; lparam: Box<Result<(), String>>
 const WM_APP_UPDATE: u32 = WM_APP + 3; // update check or install finished; lparam: Box<UpdateMsg>
+const WM_APP_SPOT: u32 = WM_APP + 4; // the place next to the tray changed
 const T_LAYOUT: usize = 1; // keeps the widget attached and positioned
 const T_ROLL: usize = 5; // animation frames while numbers roll
 /// How long a changed number rolls.
@@ -198,6 +200,8 @@ struct State {
     dark: bool,
     rendered: Option<RenderKey>,
     pos: (i32, i32, i32, i32),
+    /// Shares the room next to the tray with other widgets.
+    protocol: Option<protocol::Protocol>,
     /// Seconds between usage fetches.
     interval: u32,
     /// Show what's left instead of what's used.
@@ -247,7 +251,7 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State {
         ctl: null_mut(), widget: null_mut(), tip: null_mut(), taskbar: null_mut(),
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
-        hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
+        hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0), protocol: None,
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
@@ -317,6 +321,7 @@ fn main() {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         with(|s| {
             s.ctl = ctl;
+            s.protocol = Some(protocol::Protocol::start(ctl, WM_APP_SPOT));
             s.taskbar_created_msg = msg;
             s.dark = system_dark();
             s.interval = read_setting("IntervalSeconds")
@@ -367,6 +372,7 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        drop(with(|s| s.protocol.take()));
     }
 }
 
@@ -601,13 +607,24 @@ fn ensure_widget() {
 
         let gap = (2.0 * scale) as i32;
         let on_left = with(|s| s.on_left);
+        // Without a place from the protocol the widget sits right at the tray, as always.
+        let want = (!on_left && !vertical && w > 0).then(|| protocol::logical(w, dpi));
+        let spot = with(|s| s.protocol.as_ref().map_or(protocol::Spot::Unknown, |p| p.update(want)));
+        let tray_gap = match spot {
+            protocol::Spot::Hidden => {
+                ShowWindow(widget, SW_HIDE);
+                return;
+            }
+            protocol::Spot::At(px) => px,
+            protocol::Spot::Unknown => gap,
+        };
         let pos = if vertical {
             // Centered across the bar, above the tray, or at the top with "left side".
             let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
             (((h - w) / 2).max(0), y.max(0), w, wh)
         } else {
             // The left end is free on a centered taskbar (unless the Widgets button is on).
-            let x = if on_left { gap } else { tr.left - tb.left - w - gap };
+            let x = if on_left { gap } else { tr.left - tb.left - w - tray_gap };
             (x.max(0), 0, w, h)
         };
         let moved = with(|s| {
@@ -1835,6 +1852,10 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             } else {
                 hide_menu_tip();
             }
+            0
+        }
+        WM_APP_SPOT => {
+            ensure_widget();
             0
         }
         WM_APP_UPDATE => {
