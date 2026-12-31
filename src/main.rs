@@ -238,6 +238,8 @@ struct State {
     /// "Move widget" was picked: the next drag moves the widget.
     moving: bool,
     drag: Option<Drag>,
+    /// The left button went down on the widget as a plain click, not to move it.
+    pressed: bool,
     /// Pixel-art mark instead of the asterisk.
     pixel_icon: bool,
     /// A progress ring for each limit, and whether its number sits inside it.
@@ -275,7 +277,7 @@ thread_local! {
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
-        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
+        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pressed: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
     });
@@ -2059,17 +2061,23 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             1
         }
         WM_LBUTTONDOWN => {
-            if with(|s| s.moving) {
+            let moving = with(|s| {
+                s.pressed = !s.moving;
+                s.moving
+            });
+            if moving {
                 begin_drag(hwnd);
             }
             0
         }
         WM_LBUTTONUP => {
+            // Letting go after a cancelled drag is not a click.
+            let clicked = with(|s| std::mem::take(&mut s.pressed));
             if with(|s| s.drag.is_some()) {
                 drag_to_pointer();
                 end_drag(true);
                 ReleaseCapture();
-            } else if !with(|s| s.moving) {
+            } else if clicked {
                 open_usage_page();
             }
             0
