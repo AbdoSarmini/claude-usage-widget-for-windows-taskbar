@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpeci
 use windows_sys::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
     BROWSEINFOW,
@@ -61,6 +61,8 @@ const ID_RING_COLOR_ONLY: usize = 20;
 const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
+const ID_MOVE: usize = 24;
+const ID_RESET_POS: usize = 25;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -109,6 +111,11 @@ const ICON_SIZES: [(u32, &str); 4] = [(14, "Small"), (18, "Default"), (22, "Larg
 const DEFAULT_ICON_SIZE: u32 = 18;
 use render::DEFAULT_FONT_SIZE;
 
+/// Largest distance from the tray a saved position can have (pixels at 100% scaling).
+const MAX_TRAY_OFFSET: u32 = 20_000;
+/// The pointer has to move this far (pixels) before a press counts as a drag.
+const DRAG_THRESHOLD: i32 = 4;
+
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
@@ -121,6 +128,7 @@ struct RenderKey {
     dpi: u32,
     dark: bool,
     hover: bool,
+    moving: bool,
     /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll.
     rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>)>,
     show_left: bool,
@@ -186,6 +194,18 @@ impl Account {
     }
 }
 
+/// The widget being dragged along the taskbar.
+#[derive(Clone, Copy)]
+struct Drag {
+    /// Pointer position along the bar at the press, and from the widget's start to it.
+    pressed: i32,
+    grab: i32,
+    /// Past the threshold: a drag, not a click.
+    moved: bool,
+    /// `tray_offset` before the drag, to put back if it is cancelled.
+    before: Option<u32>,
+}
+
 struct State {
     ctl: HWND,
     widget: HWND,
@@ -212,6 +232,14 @@ struct State {
     hide_percent: bool,
     /// Sit at the taskbar's left end instead of next to the tray.
     on_left: bool,
+    /// Where the user dragged the widget: its distance from the tray in pixels at 100%
+    /// scaling. Takes precedence over `on_left`.
+    tray_offset: Option<u32>,
+    /// "Move widget" was picked: the next drag moves the widget.
+    moving: bool,
+    drag: Option<Drag>,
+    /// The left button went down on the widget as a plain click, not to move it.
+    pressed: bool,
     /// Pixel-art mark instead of the asterisk.
     pixel_icon: bool,
     /// A progress ring for each limit, and whether its number sits inside it.
@@ -249,7 +277,7 @@ thread_local! {
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
-        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
+        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pressed: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
     });
@@ -333,6 +361,7 @@ fn main() {
             s.hide_labels = read_setting("HideLabels") == Some(1);
             s.hide_percent = read_setting("HidePercent") == Some(1);
             s.on_left = read_setting("OnLeft") == Some(1);
+            s.tray_offset = read_setting("TrayOffset").filter(|v| *v <= MAX_TRAY_OFFSET);
             s.pixel_icon = read_setting("PixelIcon") == Some(1);
             s.rings = read_setting("Rings") == Some(1);
             s.ring_text = read_setting("RingText") == Some(1);
@@ -462,8 +491,62 @@ fn backoff_secs(interval: u32, rate_limited: u32, retry_after: Option<u64>) -> u
 
 // ---------- widget ----------
 
-/// Creates the widget inside the taskbar if needed, positions it just left of
-/// the tray area, and redraws it when anything visible changed.
+/// The taskbar's geometry, in screen pixels.
+struct Bar {
+    rect: RECT,
+    tray: RECT,
+    /// A vertical taskbar (ExplorerPatcher, Windhawk, Windows 10) is taller than wide:
+    /// the widget then stacks its lines and its height follows the content.
+    vertical: bool,
+    dpi: u32,
+    scale: f32,
+}
+
+impl Bar {
+    /// Where the bar starts, and the room before the tray, along the bar.
+    fn span(&self) -> (i32, i32) {
+        if self.vertical {
+            (self.rect.top, self.tray.top - self.rect.top)
+        } else {
+            (self.rect.left, self.tray.left - self.rect.left)
+        }
+    }
+}
+
+unsafe fn measure_bar(taskbar: HWND) -> Bar {
+    let mut tb = std::mem::zeroed::<RECT>();
+    GetWindowRect(taskbar, &mut tb);
+    let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
+    let mut tr = std::mem::zeroed::<RECT>();
+    if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 {
+        tr = tb;
+        tr.left = tb.right;
+        tr.top = tb.bottom;
+    }
+    let dpi = GetDpiForWindow(taskbar).max(96);
+    Bar { rect: tb, tray: tr, vertical: tb.bottom - tb.top > tb.right - tb.left, dpi, scale: dpi as f32 / 96.0 }
+}
+
+/// Where the widget starts along the bar. `room` is the space before the tray and `size`
+/// the widget's length, in pixels.
+fn place(room: i32, size: i32, scale: f32, on_left: bool, tray_offset: Option<u32>) -> i32 {
+    let gap = (2.0 * scale) as i32;
+    let start = match tray_offset {
+        Some(o) => room - size - (o as f32 * scale).round() as i32,
+        None if on_left => gap,
+        None => room - size - gap,
+    };
+    start.max(0)
+}
+
+/// The `tray_offset` that puts the widget at `start`, kept between the bar's edge and the tray.
+fn offset_at(start: i32, room: i32, size: i32, scale: f32) -> u32 {
+    let px = (room - size - start.max(0)).max(0);
+    ((px as f32 / scale).round() as u32).min(MAX_TRAY_OFFSET)
+}
+
+/// Creates the widget inside the taskbar if needed, positions it, and redraws it
+/// when anything visible changed.
 fn ensure_widget() {
     unsafe {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), null());
@@ -495,21 +578,8 @@ fn ensure_widget() {
             update_tooltip();
         }
 
-        let mut tb = std::mem::zeroed::<RECT>();
-        GetWindowRect(taskbar, &mut tb);
-        let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
-        let mut tr = std::mem::zeroed::<RECT>();
-        if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 {
-            tr = tb;
-            tr.left = tb.right;
-            tr.top = tb.bottom;
-        }
-        // A vertical taskbar (ExplorerPatcher, Windhawk, Windows 10) is taller than wide:
-        // the widget then stacks its lines and `h` is the bar's width.
-        let vertical = tb.bottom - tb.top > tb.right - tb.left;
+        let Bar { rect: tb, tray: tr, vertical, dpi, scale } = measure_bar(taskbar);
         let h = if vertical { tb.right - tb.left } else { tb.bottom - tb.top };
-        let dpi = GetDpiForWindow(taskbar).max(96);
-        let scale = dpi as f32 / 96.0;
 
         let (key, needs_render, model) = with(|s| {
             let rows: Vec<render::Row> = s
@@ -541,6 +611,7 @@ fn ensure_widget() {
                 dpi,
                 dark: s.dark,
                 hover: s.hover,
+                moving: s.moving,
                 rows: rows
                     .iter()
                     .map(|r| {
@@ -568,6 +639,7 @@ fn ensure_widget() {
             let model = render::Model {
                 rows,
                 hover: s.hover,
+                moving: s.moving,
                 dark: s.dark,
                 show_left: s.show_left,
                 font_size: s.font_size,
@@ -599,16 +671,14 @@ fn ensure_widget() {
             with(|s| s.rendered = Some(key));
         }
 
-        let gap = (2.0 * scale) as i32;
-        let on_left = with(|s| s.on_left);
+        let (on_left, tray_offset) = with(|s| (s.on_left, s.tray_offset));
         let pos = if vertical {
             // Centered across the bar, above the tray, or at the top with "left side".
-            let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
-            (((h - w) / 2).max(0), y.max(0), w, wh)
+            let y = place(tr.top - tb.top, wh, scale, on_left, tray_offset);
+            (((h - w) / 2).max(0), y, w, wh)
         } else {
             // The left end is free on a centered taskbar (unless the Widgets button is on).
-            let x = if on_left { gap } else { tr.left - tb.left - w - gap };
-            (x.max(0), 0, w, h)
+            (place(tr.left - tb.left, w, scale, on_left, tray_offset), 0, w, h)
         };
         let moved = with(|s| {
             let changed = s.pos != pos;
@@ -622,6 +692,70 @@ fn ensure_widget() {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
+}
+
+/// The pointer's position along the bar, in screen pixels.
+unsafe fn pointer_along(bar: &Bar) -> i32 {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    if bar.vertical { pt.y } else { pt.x }
+}
+
+/// Turns "Move widget" on or off.
+fn set_moving(on: bool) {
+    with(|s| s.moving = on);
+    ensure_widget();
+    update_tooltip();
+}
+
+unsafe fn begin_drag(widget: HWND) {
+    let bar = measure_bar(with(|s| s.taskbar));
+    let at = pointer_along(&bar);
+    with(|s| {
+        let start = bar.span().0 + if bar.vertical { s.pos.1 } else { s.pos.0 };
+        s.drag = Some(Drag { pressed: at, grab: at - start, moved: false, before: s.tray_offset });
+    });
+    SetCapture(widget);
+}
+
+unsafe fn drag_to_pointer() {
+    let bar = measure_bar(with(|s| s.taskbar));
+    let at = pointer_along(&bar);
+    let (origin, room) = bar.span();
+    with(|s| {
+        let size = if bar.vertical { s.pos.3 } else { s.pos.2 };
+        let Some(d) = &mut s.drag else { return };
+        d.moved |= (at - d.pressed).abs() >= DRAG_THRESHOLD;
+        if d.moved {
+            s.tray_offset = Some(offset_at(at - d.grab - origin, room, size, bar.scale));
+        }
+    });
+    ensure_widget();
+}
+
+/// Ends the drag and "Move widget". `keep` saves the new place; otherwise the old one returns.
+fn end_drag(keep: bool) {
+    let Some(d) = with(|s| s.drag.take()) else { return };
+    if keep && d.moved {
+        // The new place replaces "left side".
+        let offset = with(|s| {
+            s.on_left = false;
+            s.tray_offset
+        });
+        write_setting("OnLeft", 0);
+        if let Some(o) = offset {
+            write_setting("TrayOffset", o);
+        }
+    } else {
+        with(|s| s.tray_offset = d.before);
+    }
+    set_moving(false);
+}
+
+/// Forgets where the user dragged the widget.
+fn clear_tray_offset() {
+    with(|s| s.tray_offset = None);
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, w!("TrayOffset")) };
 }
 
 unsafe fn present(widget: HWND, f: &render::Frame) {
@@ -693,6 +827,9 @@ fn update_tooltip() {
 }
 
 fn tooltip_text(s: &State) -> String {
+    if s.moving {
+        return "Drag the widget along the taskbar.\nClick it to stop moving.".into();
+    }
     let mut out = String::from("Claude usage");
     let multi = s.accounts.len() > 1;
     let indent = if multi { "  " } else { "" };
@@ -1413,6 +1550,9 @@ unsafe fn show_menu() {
     let vertical = with(|s| s.rendered.as_ref().is_some_and(|k| k.vertical));
     let side = if vertical { w!("Show on the top side") } else { w!("Show on the left side") };
     AppendMenuW(custom, tick(ID_ON_LEFT), ID_ON_LEFT, side);
+    let (moving, placed) = with(|s| (s.moving, s.tray_offset.is_some()));
+    AppendMenuW(custom, MF_STRING, ID_MOVE, if moving { w!("Stop moving") } else { w!("Move widget") });
+    AppendMenuW(custom, if placed { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_RESET_POS, w!("Reset position"));
     // Only matters with more than one account.
     let n_accounts = with(|s| s.accounts.len());
     let per = CreatePopupMenu();
@@ -1483,6 +1623,11 @@ unsafe fn show_menu() {
     }
     match cmd as usize {
         ID_REFRESH => start_fetch_all(),
+        ID_MOVE => set_moving(!with(|s| s.moving)),
+        ID_RESET_POS => {
+            clear_tray_offset();
+            ensure_widget();
+        }
         ID_ADD_ACCOUNT => add_account(),
         id if (ID_REMOVE_BASE..ID_REMOVE_BASE + labels.len()).contains(&id) => {
             remove_account(id - ID_REMOVE_BASE);
@@ -1526,7 +1671,7 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_HIDE_LABELS => s.hide_labels,
             ID_HIDE_PERCENT => s.hide_percent,
             ID_FAKE_DATA => s.fake_data,
-            ID_ON_LEFT => s.on_left,
+            ID_ON_LEFT => s.on_left && s.tray_offset.is_none(),
             // Ticked limits are shown.
             ID_HIDE_FIVE => !s.hide_five,
             ID_HIDE_WEEK => !s.hide_week,
@@ -1630,6 +1775,8 @@ fn apply_setting(id: usize) -> bool {
             ensure_widget();
         }
         ID_ON_LEFT => {
+            // Picking a side drops the place the user dragged the widget to.
+            clear_tray_offset();
             let on = with(|s| {
                 s.on_left = !s.on_left;
                 s.on_left
@@ -1727,6 +1874,10 @@ unsafe fn refresh_menu(menu: HMENU) {
         }
         if (ID_RING_MARGIN_BASE..ID_RING_MARGIN_BASE + RING_MARGINS.len()).contains(&id) {
             let on = with(|s| s.rings && s.ring_text);
+            EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
+        }
+        if id == ID_RESET_POS {
+            let on = with(|s| s.tray_offset.is_some());
             EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
         }
         if id == ID_RING_TEXT || id == ID_RING_COLOR_ONLY || id == ID_RING_SPACE {
@@ -1894,6 +2045,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 TrackMouseEvent(&mut tme);
                 ensure_widget();
             }
+            if with(|s| s.drag.is_some()) {
+                drag_to_pointer();
+            }
             0
         }
         WM_MOUSELEAVE => {
@@ -1901,12 +2055,44 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             ensure_widget();
             0
         }
+        WM_SETCURSOR if with(|s| s.moving) => {
+            let vertical = with(|s| s.rendered.as_ref().is_some_and(|k| k.vertical));
+            SetCursor(LoadCursorW(null_mut(), if vertical { IDC_SIZENS } else { IDC_SIZEWE }));
+            1
+        }
+        WM_LBUTTONDOWN => {
+            let moving = with(|s| {
+                s.pressed = !s.moving;
+                s.moving
+            });
+            if moving {
+                begin_drag(hwnd);
+            }
+            0
+        }
         WM_LBUTTONUP => {
-            open_usage_page();
+            // Letting go after a cancelled drag is not a click.
+            let clicked = with(|s| std::mem::take(&mut s.pressed));
+            if with(|s| s.drag.is_some()) {
+                drag_to_pointer();
+                end_drag(true);
+                ReleaseCapture();
+            } else if clicked {
+                open_usage_page();
+            }
+            0
+        }
+        // Something else took the mouse, or a right click cancelled the drag.
+        WM_CAPTURECHANGED => {
+            end_drag(false);
             0
         }
         WM_RBUTTONUP => {
-            show_menu();
+            if with(|s| s.drag.is_some()) {
+                ReleaseCapture();
+            } else {
+                show_menu();
+            }
             0
         }
         WM_DESTROY => {
@@ -1914,6 +2100,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if s.widget == hwnd {
                     s.widget = null_mut();
                     s.tip = null_mut();
+                    // Explorer closed mid-drag: keep the saved place.
+                    if let Some(d) = s.drag.take() {
+                        s.tray_offset = d.before;
+                        s.moving = false;
+                    }
                 }
             });
             0
@@ -1928,6 +2119,31 @@ mod tests {
 
     fn account() -> Account {
         Account::new(0, PathBuf::from("none"))
+    }
+
+    #[test]
+    fn placing() {
+        // Next to the tray, at the left end, and dragged 100 px (at 100%) from the tray.
+        assert_eq!(place(1000, 200, 1.0, false, None), 798);
+        assert_eq!(place(1000, 200, 1.0, true, None), 2);
+        assert_eq!(place(1000, 200, 1.5, true, Some(100)), 650);
+        // Never past the bar's start, even when the widget grows or the tray widens.
+        assert_eq!(place(1000, 200, 1.0, false, Some(900)), 0);
+        assert_eq!(place(150, 200, 1.0, false, None), 0);
+    }
+
+    #[test]
+    fn dragging() {
+        assert_eq!(offset_at(700, 1000, 200, 1.0), 100);
+        assert_eq!(offset_at(-50, 1000, 200, 1.0), 800);
+        assert_eq!(offset_at(950, 1000, 200, 1.0), 0);
+        // The saved distance puts the widget back within a pixel at any scale.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for start in 0..800 {
+                let back = place(1000, 200, scale, false, Some(offset_at(start, 1000, 200, scale)));
+                assert!((back - start).abs() <= 1, "{scale} {start} {back}");
+            }
+        }
     }
 
     #[test]
