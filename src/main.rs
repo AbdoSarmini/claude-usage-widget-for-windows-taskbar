@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpeci
 use windows_sys::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
     BROWSEINFOW,
@@ -61,6 +61,8 @@ const ID_RING_COLOR_ONLY: usize = 20;
 const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
+const ID_MOVE: usize = 24;
+const ID_RESET_POS: usize = 25;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -88,6 +90,12 @@ const INTERVALS: [(u32, &str); 7] = [
     (1800, "30 minutes"),
 ];
 const DEFAULT_INTERVAL: u32 = 120;
+/// Numbers may be this much older than the interval before they count as outdated.
+const OUTDATED_GRACE_SECS: i64 = 60;
+/// Longest wait the backoff grows to on its own.
+const MAX_BACKOFF: u32 = 3600;
+/// Longest `Retry-After` honored.
+const MAX_RETRY_AFTER: u32 = 7200;
 
 /// Font size choices (pixels at 100% scaling, menu label).
 const FONT_SIZES: [(u32, &str); 6] = [
@@ -103,6 +111,11 @@ const ICON_SIZES: [(u32, &str); 4] = [(14, "Small"), (18, "Default"), (22, "Larg
 const DEFAULT_ICON_SIZE: u32 = 18;
 use render::DEFAULT_FONT_SIZE;
 
+/// Largest distance from the tray a saved position can have (pixels at 100% scaling).
+const MAX_TRAY_OFFSET: u32 = 20_000;
+/// The pointer has to move this far (pixels) before a press counts as a drag.
+const DRAG_THRESHOLD: i32 = 4;
+
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
@@ -115,11 +128,9 @@ struct RenderKey {
     dpi: u32,
     dark: bool,
     hover: bool,
-    /// Solid color painted behind everything, so the app buttons can't show
-    /// through the numbers.
-    backdrop: Option<render::Rgba>,
-    /// Per account: rounded 5-hour %, weekly %, Fable %, stale.
-    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, Option<u32>)>,
+    moving: bool,
+    /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll.
+    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>)>,
     show_left: bool,
     font_size: u32,
     icon_size: u32,
@@ -151,19 +162,48 @@ struct Account {
     last_ok: Option<i64>,
     error: Option<String>,
     fetching: bool,
-    /// Rate-limit errors in a row; each one doubles the wait.
+    /// Rate-limit errors since the last successful fetch; each one doubles the wait.
     rate_limited: u32,
+    /// After a rate-limit error: when (unix seconds) the wait ends.
+    limited_until: Option<i64>,
 }
 
 impl Account {
     fn new(id: u32, dir: PathBuf) -> Account {
         let label = api::account_label(&dir);
-        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0 }
+        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0, limited_until: None }
     }
 
     fn is_stale(&self) -> bool {
         self.error.is_some() && self.last_ok.map_or(true, |t| now() - t > 600)
     }
+
+    /// The numbers are older than the update interval allows, or couldn't be
+    /// loaded: shows the warning triangle. Waits for a fetch already under way
+    /// unless the last one failed.
+    fn is_outdated(&self, interval: u32) -> bool {
+        match self.last_ok {
+            None => self.error.is_some(),
+            Some(t) => (self.error.is_some() || !self.fetching) && now() - t > interval as i64 + OUTDATED_GRACE_SECS,
+        }
+    }
+
+    /// Seconds left of a rate-limit wait.
+    fn limit_left(&self) -> u32 {
+        self.limited_until.map_or(0, |t| (t - now()).clamp(0, MAX_RETRY_AFTER as i64) as u32)
+    }
+}
+
+/// The widget being dragged along the taskbar.
+#[derive(Clone, Copy)]
+struct Drag {
+    /// Pointer position along the bar at the press, and from the widget's start to it.
+    pressed: i32,
+    grab: i32,
+    /// Past the threshold: a drag, not a click.
+    moved: bool,
+    /// `tray_offset` before the drag, to put back if it is cancelled.
+    before: Option<u32>,
 }
 
 struct State {
@@ -178,10 +218,6 @@ struct State {
     dark: bool,
     rendered: Option<RenderKey>,
     pos: (i32, i32, i32, i32),
-    /// The taskbar's own background color, read from the clear strip along the
-    /// bar's edge, and when it was last read.
-    taskbar_bg: Option<render::Rgba>,
-    bg_read: Option<Instant>,
     /// Seconds between usage fetches.
     interval: u32,
     /// Show what's left instead of what's used.
@@ -196,6 +232,14 @@ struct State {
     hide_percent: bool,
     /// Sit at the taskbar's left end instead of next to the tray.
     on_left: bool,
+    /// Where the user dragged the widget: its distance from the tray in pixels at 100%
+    /// scaling. Takes precedence over `on_left`.
+    tray_offset: Option<u32>,
+    /// "Move widget" was picked: the next drag moves the widget.
+    moving: bool,
+    drag: Option<Drag>,
+    /// The left button went down on the widget as a plain click, not to move it.
+    pressed: bool,
     /// Pixel-art mark instead of the asterisk.
     pixel_icon: bool,
     /// A progress ring for each limit, and whether its number sits inside it.
@@ -232,9 +276,8 @@ thread_local! {
         ctl: null_mut(), widget: null_mut(), tip: null_mut(), taskbar: null_mut(),
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
-        taskbar_bg: None, bg_read: None,
         interval: DEFAULT_INTERVAL, show_left: false,
-        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
+        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pressed: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
     });
@@ -318,6 +361,7 @@ fn main() {
             s.hide_labels = read_setting("HideLabels") == Some(1);
             s.hide_percent = read_setting("HidePercent") == Some(1);
             s.on_left = read_setting("OnLeft") == Some(1);
+            s.tray_offset = read_setting("TrayOffset").filter(|v| *v <= MAX_TRAY_OFFSET);
             s.pixel_icon = read_setting("PixelIcon") == Some(1);
             s.rings = read_setting("Rings") == Some(1);
             s.ring_text = read_setting("RingText") == Some(1);
@@ -396,22 +440,35 @@ fn on_result(res: FetchResult) {
         let a = s.accounts.iter_mut().find(|a| a.id == res.id)?;
         a.fetching = false;
         a.label = res.label;
-        let limited = matches!(res.r, Err(api::FetchError::RateLimited));
+        let mut wait = interval;
         match res.r {
             Ok(u) => {
                 a.prev = a.usage.filter(|_| roll).map(|old| (old, Instant::now()));
                 a.usage = Some(u);
                 a.last_ok = Some(now());
                 a.error = None;
+                a.rate_limited = 0;
+                a.limited_until = None;
+                if s.fake_data {
+                    wait = FAKE_DATA_SECS;
+                }
             }
-            Err(e) => a.error = Some(e.message()),
+            Err(api::FetchError::RateLimited(retry_after)) => {
+                // "Refresh now" during a wait doesn't make the wait grow.
+                if a.limit_left() == 0 {
+                    a.rate_limited += 1;
+                }
+                wait = backoff_secs(interval, a.rate_limited, retry_after);
+                let until = now() + wait as i64;
+                a.limited_until = Some(until);
+                a.error = Some(format!("Rate limited, retrying at {}.", local_time(until, false)));
+            }
+            Err(e) => {
+                // Not a rate limit, but one may still be running.
+                wait = wait.max(a.limit_left());
+                a.error = Some(e.message());
+            }
         }
-        if limited {
-            a.rate_limited += 1;
-        } else {
-            a.rate_limited = 0;
-        }
-        let wait = if s.fake_data { FAKE_DATA_SECS } else { backoff_secs(interval, a.rate_limited) };
         Some((s.ctl, wait))
     });
     if let Some((ctl, secs)) = next {
@@ -424,40 +481,72 @@ fn on_result(res: FetchResult) {
     update_tooltip();
 }
 
-/// Wait before the next fetch. Normally the user's interval. After rate-limit
-/// errors in a row it doubles each time, up to 10 minutes (never below the
-/// user's interval).
-fn backoff_secs(interval: u32, rate_limited: u32) -> u32 {
-    const MAX_BACKOFF: u32 = 600;
-    let grown = interval.saturating_mul(1 << rate_limited.min(10));
-    grown.min(MAX_BACKOFF).max(interval)
+/// Wait after a rate-limit error: the user's interval, doubled for each error,
+/// up to an hour. The server's `Retry-After` can only make it longer, as it is
+/// sometimes 0.
+fn backoff_secs(interval: u32, rate_limited: u32, retry_after: Option<u64>) -> u32 {
+    let grown = interval.saturating_mul(1 << rate_limited.min(10)).min(MAX_BACKOFF);
+    grown.max(retry_after.unwrap_or(0).min(MAX_RETRY_AFTER as u64) as u32)
 }
 
 // ---------- widget ----------
 
-/// Reads the taskbar's background color off the screen, so the backdrop matches
-/// whatever theme, accent color or acrylic tint is in use. Two points a little
-/// apart have to agree, so an icon or a tooltip can't be taken for the bar.
-unsafe fn taskbar_color(p1: (i32, i32), p2: (i32, i32)) -> Option<render::Rgba> {
-    let dc = GetDC(null_mut());
-    if dc.is_null() {
-        return None;
-    }
-    let (a, b) = (GetPixel(dc, p1.0, p1.1), GetPixel(dc, p2.0, p2.1));
-    ReleaseDC(null_mut(), dc);
-    let chan = |c: u32, shift: u32| ((c >> shift) & 255) as i32;
-    if a == CLR_INVALID || b == CLR_INVALID
-        || (0..3).any(|i| (chan(a, i * 8) - chan(b, i * 8)).abs() > 8)
-    {
-        return None;
-    }
-    let f = |shift: u32| chan(a, shift) as f32 / 255.0;
-    // COLORREF is 0x00BBGGRR.
-    Some(render::Rgba(f(0), f(8), f(16), 1.0))
+/// The taskbar's geometry, in screen pixels.
+struct Bar {
+    rect: RECT,
+    tray: RECT,
+    /// A vertical taskbar (ExplorerPatcher, Windhawk, Windows 10) is taller than wide:
+    /// the widget then stacks its lines and its height follows the content.
+    vertical: bool,
+    dpi: u32,
+    scale: f32,
 }
 
-/// Creates the widget inside the taskbar if needed, positions it just left of
-/// the tray area, and redraws it when anything visible changed.
+impl Bar {
+    /// Where the bar starts, and the room before the tray, along the bar.
+    fn span(&self) -> (i32, i32) {
+        if self.vertical {
+            (self.rect.top, self.tray.top - self.rect.top)
+        } else {
+            (self.rect.left, self.tray.left - self.rect.left)
+        }
+    }
+}
+
+unsafe fn measure_bar(taskbar: HWND) -> Bar {
+    let mut tb = std::mem::zeroed::<RECT>();
+    GetWindowRect(taskbar, &mut tb);
+    let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
+    let mut tr = std::mem::zeroed::<RECT>();
+    if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 {
+        tr = tb;
+        tr.left = tb.right;
+        tr.top = tb.bottom;
+    }
+    let dpi = GetDpiForWindow(taskbar).max(96);
+    Bar { rect: tb, tray: tr, vertical: tb.bottom - tb.top > tb.right - tb.left, dpi, scale: dpi as f32 / 96.0 }
+}
+
+/// Where the widget starts along the bar. `room` is the space before the tray and `size`
+/// the widget's length, in pixels.
+fn place(room: i32, size: i32, scale: f32, on_left: bool, tray_offset: Option<u32>) -> i32 {
+    let gap = (2.0 * scale) as i32;
+    let start = match tray_offset {
+        Some(o) => room - size - (o as f32 * scale).round() as i32,
+        None if on_left => gap,
+        None => room - size - gap,
+    };
+    start.max(0)
+}
+
+/// The `tray_offset` that puts the widget at `start`, kept between the bar's edge and the tray.
+fn offset_at(start: i32, room: i32, size: i32, scale: f32) -> u32 {
+    let px = (room - size - start.max(0)).max(0);
+    ((px as f32 / scale).round() as u32).min(MAX_TRAY_OFFSET)
+}
+
+/// Creates the widget inside the taskbar if needed, positions it, and redraws it
+/// when anything visible changed.
 fn ensure_widget() {
     unsafe {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), null());
@@ -489,77 +578,8 @@ fn ensure_widget() {
             update_tooltip();
         }
 
-        let mut tb = std::mem::zeroed::<RECT>();
-        GetWindowRect(taskbar, &mut tb);
-        let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
-        let mut tr = std::mem::zeroed::<RECT>();
-        if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 {
-            tr = tb;
-            tr.left = tb.right;
-            tr.top = tb.bottom;
-        }
-        // A vertical taskbar (ExplorerPatcher, Windhawk, Windows 10) is taller than wide:
-        // the widget then stacks its lines and `h` is the bar's width.
-        let vertical = tb.bottom - tb.top > tb.right - tb.left;
+        let Bar { rect: tb, tray: tr, vertical, dpi, scale } = measure_bar(taskbar);
         let h = if vertical { tb.right - tb.left } else { tb.bottom - tb.top };
-        let dpi = GetDpiForWindow(taskbar).max(96);
-        let scale = dpi as f32 / 96.0;
-
-        let gap = (2.0 * scale) as i32;
-        let on_left = with(|s| s.on_left);
-        // Where the widget sits, for a given size.
-        let place = |w: i32, wh: i32| -> (i32, i32, i32, i32) {
-            if vertical {
-                // Centered across the bar, above the tray, or at the top with "left side".
-                let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
-                (((h - w) / 2).max(0), y.max(0), w, wh)
-            } else {
-                // The left end is free on a centered taskbar (unless the Widgets button is on).
-                let x = if on_left { gap } else { tr.left - tb.left - w - gap };
-                (x.max(0), 0, w, h)
-            }
-        };
-
-        // The app buttons share this strip of the taskbar, and Windows gives
-        // the widget no way to ask how far along they reach: Windows 11 draws
-        // them in a XAML island spanning the whole bar, and the old rebar
-        // window that used to say is left behind hidden and meaningless. So
-        // the widget always paints the bar's own color behind itself. Over
-        // empty taskbar that changes nothing; over a button it hides the label
-        // that would otherwise show through the numbers.
-        //
-        // The color is read from the first rows along the bar's edge, which
-        // stay clear of the buttons even when one sits right under the widget,
-        // and beside the widget, so it doesn't read its own pixels back.
-        let (prev_w, prev_h) = with(|s| (s.pos.2, s.pos.3));
-        let due = with(|s| s.bg_read.map_or(true, |t| t.elapsed().as_secs() >= 2));
-        if prev_w > 0 && due {
-            let p = place(prev_w, prev_h);
-            let (l, t) = (tb.left + p.0, tb.top + p.1);
-            let edge = (h / 24).clamp(1, 2);
-            // Beside the widget by `off`, on whichever side is still on the bar.
-            let beside = |off: i32| {
-                if vertical {
-                    let y = if t - off > tb.top { t - off } else { t + p.3 + off };
-                    (tb.left + edge, y.clamp(tb.top, tb.bottom - 1))
-                } else {
-                    let x = if l - off > tb.left { l - off } else { l + p.2 + off };
-                    (x.clamp(tb.left, tb.right - 1), tb.top + edge)
-                }
-            };
-            if let Some(c) = taskbar_color(beside(10), beside(22)) {
-                with(|s| s.taskbar_bg = Some(c));
-            }
-            with(|s| s.bg_read = Some(Instant::now()));
-        }
-        // Until a reading lands, the stock taskbar grays.
-        let backdrop = Some(with(|s| {
-            s.taskbar_bg.unwrap_or(if s.dark {
-                render::Rgba(0.125, 0.125, 0.125, 1.0) // #202020
-            } else {
-                render::Rgba(0.953, 0.953, 0.953, 1.0) // #F3F3F3
-            })
-        }));
 
         let (key, needs_render, model) = with(|s| {
             let rows: Vec<render::Row> = s
@@ -577,6 +597,7 @@ fn ensure_widget() {
                             (t < 1.0).then_some(([pct(o.five_hour), pct(o.weekly), pct(o.fable)], t))
                         }),
                         stale: a.is_stale(),
+                        outdated: a.is_outdated(s.interval),
                     }
                 })
                 .collect();
@@ -590,12 +611,12 @@ fn ensure_widget() {
                 dpi,
                 dark: s.dark,
                 hover: s.hover,
-                backdrop,
+                moving: s.moving,
                 rows: rows
                     .iter()
                     .map(|r| {
                         let pct = |v: Option<f64>| v.map(|p| p.round() as i64);
-                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.roll.map(|(_, t)| (t * 1000.0) as u32))
+                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.outdated, r.roll.map(|(_, t)| (t * 1000.0) as u32))
                     })
                     .collect(),
                 show_left: s.show_left,
@@ -618,8 +639,9 @@ fn ensure_widget() {
             let model = render::Model {
                 rows,
                 hover: s.hover,
+                moving: s.moving,
+                backdrop: None,
                 dark: s.dark,
-                backdrop,
                 show_left: s.show_left,
                 font_size: s.font_size,
                 icon_size: s.icon_size,
@@ -650,7 +672,15 @@ fn ensure_widget() {
             with(|s| s.rendered = Some(key));
         }
 
-        let pos = place(w, wh);
+        let (on_left, tray_offset) = with(|s| (s.on_left, s.tray_offset));
+        let pos = if vertical {
+            // Centered across the bar, above the tray, or at the top with "left side".
+            let y = place(tr.top - tb.top, wh, scale, on_left, tray_offset);
+            (((h - w) / 2).max(0), y, w, wh)
+        } else {
+            // The left end is free on a centered taskbar (unless the Widgets button is on).
+            (place(tr.left - tb.left, w, scale, on_left, tray_offset), 0, w, h)
+        };
         let moved = with(|s| {
             let changed = s.pos != pos;
             s.pos = pos;
@@ -663,6 +693,70 @@ fn ensure_widget() {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
+}
+
+/// The pointer's position along the bar, in screen pixels.
+unsafe fn pointer_along(bar: &Bar) -> i32 {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    if bar.vertical { pt.y } else { pt.x }
+}
+
+/// Turns "Move widget" on or off.
+fn set_moving(on: bool) {
+    with(|s| s.moving = on);
+    ensure_widget();
+    update_tooltip();
+}
+
+unsafe fn begin_drag(widget: HWND) {
+    let bar = measure_bar(with(|s| s.taskbar));
+    let at = pointer_along(&bar);
+    with(|s| {
+        let start = bar.span().0 + if bar.vertical { s.pos.1 } else { s.pos.0 };
+        s.drag = Some(Drag { pressed: at, grab: at - start, moved: false, before: s.tray_offset });
+    });
+    SetCapture(widget);
+}
+
+unsafe fn drag_to_pointer() {
+    let bar = measure_bar(with(|s| s.taskbar));
+    let at = pointer_along(&bar);
+    let (origin, room) = bar.span();
+    with(|s| {
+        let size = if bar.vertical { s.pos.3 } else { s.pos.2 };
+        let Some(d) = &mut s.drag else { return };
+        d.moved |= (at - d.pressed).abs() >= DRAG_THRESHOLD;
+        if d.moved {
+            s.tray_offset = Some(offset_at(at - d.grab - origin, room, size, bar.scale));
+        }
+    });
+    ensure_widget();
+}
+
+/// Ends the drag and "Move widget". `keep` saves the new place; otherwise the old one returns.
+fn end_drag(keep: bool) {
+    let Some(d) = with(|s| s.drag.take()) else { return };
+    if keep && d.moved {
+        // The new place replaces "left side".
+        let offset = with(|s| {
+            s.on_left = false;
+            s.tray_offset
+        });
+        write_setting("OnLeft", 0);
+        if let Some(o) = offset {
+            write_setting("TrayOffset", o);
+        }
+    } else {
+        with(|s| s.tray_offset = d.before);
+    }
+    set_moving(false);
+}
+
+/// Forgets where the user dragged the widget.
+fn clear_tray_offset() {
+    with(|s| s.tray_offset = None);
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, w!("TrayOffset")) };
 }
 
 unsafe fn present(widget: HWND, f: &render::Frame) {
@@ -734,6 +828,9 @@ fn update_tooltip() {
 }
 
 fn tooltip_text(s: &State) -> String {
+    if s.moving {
+        return "Drag the widget along the taskbar.\nClick it to stop moving.".into();
+    }
     let mut out = String::from("Claude usage");
     let multi = s.accounts.len() > 1;
     let indent = if multi { "  " } else { "" };
@@ -1454,6 +1551,9 @@ unsafe fn show_menu() {
     let vertical = with(|s| s.rendered.as_ref().is_some_and(|k| k.vertical));
     let side = if vertical { w!("Show on the top side") } else { w!("Show on the left side") };
     AppendMenuW(custom, tick(ID_ON_LEFT), ID_ON_LEFT, side);
+    let (moving, placed) = with(|s| (s.moving, s.tray_offset.is_some()));
+    AppendMenuW(custom, MF_STRING, ID_MOVE, if moving { w!("Stop moving") } else { w!("Move widget") });
+    AppendMenuW(custom, if placed { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_RESET_POS, w!("Reset position"));
     // Only matters with more than one account.
     let n_accounts = with(|s| s.accounts.len());
     let per = CreatePopupMenu();
@@ -1524,6 +1624,11 @@ unsafe fn show_menu() {
     }
     match cmd as usize {
         ID_REFRESH => start_fetch_all(),
+        ID_MOVE => set_moving(!with(|s| s.moving)),
+        ID_RESET_POS => {
+            clear_tray_offset();
+            ensure_widget();
+        }
         ID_ADD_ACCOUNT => add_account(),
         id if (ID_REMOVE_BASE..ID_REMOVE_BASE + labels.len()).contains(&id) => {
             remove_account(id - ID_REMOVE_BASE);
@@ -1567,7 +1672,7 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_HIDE_LABELS => s.hide_labels,
             ID_HIDE_PERCENT => s.hide_percent,
             ID_FAKE_DATA => s.fake_data,
-            ID_ON_LEFT => s.on_left,
+            ID_ON_LEFT => s.on_left && s.tray_offset.is_none(),
             // Ticked limits are shown.
             ID_HIDE_FIVE => !s.hide_five,
             ID_HIDE_WEEK => !s.hide_week,
@@ -1671,6 +1776,8 @@ fn apply_setting(id: usize) -> bool {
             ensure_widget();
         }
         ID_ON_LEFT => {
+            // Picking a side drops the place the user dragged the widget to.
+            clear_tray_offset();
             let on = with(|s| {
                 s.on_left = !s.on_left;
                 s.on_left
@@ -1768,6 +1875,10 @@ unsafe fn refresh_menu(menu: HMENU) {
         }
         if (ID_RING_MARGIN_BASE..ID_RING_MARGIN_BASE + RING_MARGINS.len()).contains(&id) {
             let on = with(|s| s.rings && s.ring_text);
+            EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
+        }
+        if id == ID_RESET_POS {
+            let on = with(|s| s.tray_offset.is_some());
             EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
         }
         if id == ID_RING_TEXT || id == ID_RING_COLOR_ONLY || id == ID_RING_SPACE {
@@ -1900,8 +2011,9 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_POWERBROADCAST => {
             if wp as u32 == PBT_APMRESUMEAUTOMATIC {
-                for id in with(|s| s.accounts.iter().map(|a| a.id).collect::<Vec<_>>()) {
-                    SetTimer(hwnd, T_FETCH_BASE + id as usize, 5000, None);
+                // Soon, once the network is back, but not before a rate-limit wait ends.
+                for (id, left) in with(|s| s.accounts.iter().map(|a| (a.id, a.limit_left())).collect::<Vec<_>>()) {
+                    SetTimer(hwnd, T_FETCH_BASE + id as usize, left.max(5) * 1000, None);
                 }
             }
             1
@@ -1934,6 +2046,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 TrackMouseEvent(&mut tme);
                 ensure_widget();
             }
+            if with(|s| s.drag.is_some()) {
+                drag_to_pointer();
+            }
             0
         }
         WM_MOUSELEAVE => {
@@ -1941,12 +2056,44 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             ensure_widget();
             0
         }
+        WM_SETCURSOR if with(|s| s.moving) => {
+            let vertical = with(|s| s.rendered.as_ref().is_some_and(|k| k.vertical));
+            SetCursor(LoadCursorW(null_mut(), if vertical { IDC_SIZENS } else { IDC_SIZEWE }));
+            1
+        }
+        WM_LBUTTONDOWN => {
+            let moving = with(|s| {
+                s.pressed = !s.moving;
+                s.moving
+            });
+            if moving {
+                begin_drag(hwnd);
+            }
+            0
+        }
         WM_LBUTTONUP => {
-            open_usage_page();
+            // Letting go after a cancelled drag is not a click.
+            let clicked = with(|s| std::mem::take(&mut s.pressed));
+            if with(|s| s.drag.is_some()) {
+                drag_to_pointer();
+                end_drag(true);
+                ReleaseCapture();
+            } else if clicked {
+                open_usage_page();
+            }
+            0
+        }
+        // Something else took the mouse, or a right click cancelled the drag.
+        WM_CAPTURECHANGED => {
+            end_drag(false);
             0
         }
         WM_RBUTTONUP => {
-            show_menu();
+            if with(|s| s.drag.is_some()) {
+                ReleaseCapture();
+            } else {
+                show_menu();
+            }
             0
         }
         WM_DESTROY => {
@@ -1954,10 +2101,115 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if s.widget == hwnd {
                     s.widget = null_mut();
                     s.tip = null_mut();
+                    // Explorer closed mid-drag: keep the saved place.
+                    if let Some(d) = s.drag.take() {
+                        s.tray_offset = d.before;
+                        s.moving = false;
+                    }
                 }
             });
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Account {
+        Account::new(0, PathBuf::from("none"))
+    }
+
+    #[test]
+    fn placing() {
+        // Next to the tray, at the left end, and dragged 100 px (at 100%) from the tray.
+        assert_eq!(place(1000, 200, 1.0, false, None), 798);
+        assert_eq!(place(1000, 200, 1.0, true, None), 2);
+        assert_eq!(place(1000, 200, 1.5, true, Some(100)), 650);
+        // Never past the bar's start, even when the widget grows or the tray widens.
+        assert_eq!(place(1000, 200, 1.0, false, Some(900)), 0);
+        assert_eq!(place(150, 200, 1.0, false, None), 0);
+    }
+
+    #[test]
+    fn dragging() {
+        assert_eq!(offset_at(700, 1000, 200, 1.0), 100);
+        assert_eq!(offset_at(-50, 1000, 200, 1.0), 800);
+        assert_eq!(offset_at(950, 1000, 200, 1.0), 0);
+        // The saved distance puts the widget back within a pixel at any scale.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for start in 0..800 {
+                let back = place(1000, 200, scale, false, Some(offset_at(start, 1000, 200, scale)));
+                assert!((back - start).abs() <= 1, "{scale} {start} {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn backoff() {
+        let waits = |interval| (1..=6).map(|n| backoff_secs(interval, n, None) / 60).collect::<Vec<_>>();
+        assert_eq!(waits(120), [4, 8, 16, 32, 60, 60]);
+        assert_eq!(waits(600), [20, 40, 60, 60, 60, 60]);
+        assert_eq!(waits(1800), [60; 6]);
+        assert_eq!(backoff_secs(1800, u32::MAX, None), MAX_BACKOFF);
+        // Retry-After is a minimum, and a huge one can't overflow the timer.
+        assert_eq!(backoff_secs(120, 1, Some(0)), 240);
+        assert_eq!(backoff_secs(120, 1, Some(5400)), 5400);
+        assert_eq!(backoff_secs(120, 1, Some(u64::MAX)), MAX_RETRY_AFTER);
+        assert!(MAX_RETRY_AFTER.checked_mul(1000).is_some_and(|ms| ms <= i32::MAX as u32));
+    }
+
+    #[test]
+    fn limit_left() {
+        let mut a = account();
+        assert_eq!(a.limit_left(), 0);
+        a.limited_until = Some(now() - 10);
+        assert_eq!(a.limit_left(), 0);
+        a.limited_until = Some(now() + 100);
+        assert!((99..=100).contains(&a.limit_left()));
+    }
+
+    /// Feeds results through `on_result`, as the fetch thread does.
+    #[test]
+    fn rate_limit_sequence() {
+        with(|s| s.accounts.push(account()));
+        let send = |r| {
+            on_result(FetchResult { id: 0, label: String::new(), r });
+            with(|s| (s.accounts[0].rate_limited, s.accounts[0].limit_left()))
+        };
+        let near = |(n, left): (u32, u32), want: (u32, u32)| {
+            assert!(n == want.0 && left <= want.1 && left + 2 >= want.1, "{n} {left}, wanted {want:?}")
+        };
+        let expire = || with(|s| s.accounts[0].limited_until = Some(now()));
+        near(send(Err(api::FetchError::RateLimited(None))), (1, 240));
+        assert!(with(|s| s.accounts[0].error.clone()).unwrap().starts_with("Rate limited, retrying at "));
+        // Again during the wait (Refresh now): no growth.
+        near(send(Err(api::FetchError::RateLimited(None))), (1, 240));
+        // Another error keeps both the count and the wait.
+        near(send(Err(api::FetchError::Busy)), (1, 240));
+        expire();
+        near(send(Err(api::FetchError::Other("offline".into()))), (1, 0));
+        near(send(Err(api::FetchError::RateLimited(Some(900)))), (2, 900));
+        near(send(Ok(api::Usage::default())), (0, 0));
+        assert!(with(|s| s.accounts[0].error.is_none()));
+    }
+
+    #[test]
+    fn outdated() {
+        let mut a = account();
+        a.fetching = true;
+        assert!(!a.is_outdated(120)); // still loading
+        a.fetching = false;
+        a.error = Some(String::new());
+        assert!(a.is_outdated(120)); // never loaded
+        a.last_ok = Some(now() - 150);
+        assert!(!a.is_outdated(120));
+        a.last_ok = Some(now() - 200);
+        assert!(a.is_outdated(120));
+        a.fetching = true; // retrying: the triangle stays
+        assert!(a.is_outdated(120));
+        assert!(!a.is_outdated(1800)); // still fresh for a 30-minute interval
     }
 }

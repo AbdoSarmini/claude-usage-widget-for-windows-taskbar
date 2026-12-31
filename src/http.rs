@@ -2,11 +2,16 @@
 
 use std::ffi::c_void;
 use std::ptr::null;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::System::Time::SystemTimeToFileTime;
 
 pub struct Response {
     pub status: u32,
     pub body: Vec<u8>,
+    /// Seconds from the `Retry-After` header, if there was one.
+    pub retry_after: Option<u64>,
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -32,6 +37,35 @@ fn check(h: *mut c_void, what: &str) -> Result<Handle, String> {
 
 fn last_error() -> u32 {
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+/// Reads `Retry-After`: either a number of seconds or an HTTP date.
+unsafe fn retry_after(req: *mut c_void) -> Option<u64> {
+    let mut buf = [0u16; 64];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    if WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_RETRY_AFTER,
+        null(),
+        buf.as_mut_ptr() as *mut c_void,
+        &mut size,
+        std::ptr::null_mut(),
+    ) == 0
+    {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buf[..size as usize / 2]);
+    if let Ok(secs) = text.trim().parse() {
+        return Some(secs);
+    }
+    let mut st = std::mem::zeroed();
+    let mut ft = std::mem::zeroed::<FILETIME>();
+    if WinHttpTimeToSystemTime(wide(text.trim()).as_ptr(), &mut st) == 0 || SystemTimeToFileTime(&st, &mut ft) == 0 {
+        return None;
+    }
+    let at = ((ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64) / 10_000_000;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() + 11_644_473_600;
+    Some(at.saturating_sub(now))
 }
 
 /// `headers` are CRLF-separated "Name: value" lines.
@@ -91,6 +125,7 @@ pub fn request(
             &mut size,
             std::ptr::null_mut(),
         );
+        let retry_after = retry_after(req.0);
         let mut out = Vec::new();
         loop {
             let mut avail = 0u32;
@@ -111,6 +146,6 @@ pub fn request(
                 break;
             }
         }
-        Ok(Response { status, body: out })
+        Ok(Response { status, body: out, retry_after })
     }
 }

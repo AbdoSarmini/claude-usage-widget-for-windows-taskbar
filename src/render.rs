@@ -16,6 +16,8 @@ pub struct Palette {
     pub value: Rgba,
     pub warn: Rgba,
     pub crit: Rgba,
+    /// The "numbers are out of date" triangle.
+    pub alert: Rgba,
     pub divider: Rgba,
     pub hover: Rgba,
 }
@@ -35,6 +37,7 @@ pub fn palette(dark: bool) -> Palette {
             value: c(0xFFFFFF, 1.0),
             warn: c(0xF5A35C, 1.0),
             crit: c(0xFF7B72, 1.0),
+            alert: c(0xFFCC00, 1.0),
             divider: c(0xFFFFFF, 0.22),
             hover: c(0xFFFFFF, 0.07),
         }
@@ -44,6 +47,7 @@ pub fn palette(dark: bool) -> Palette {
             value: c(0x1B1B1B, 1.0),
             warn: c(0xB4500F, 1.0),
             crit: c(0xC42B1C, 1.0),
+            alert: c(0xFFC107, 1.0),
             divider: c(0x000000, 0.18),
             hover: c(0xFFFFFF, 0.55),
         }
@@ -52,6 +56,8 @@ pub fn palette(dark: bool) -> Palette {
 
 const RING_BLUE: Rgba = Rgba(0.298, 0.608, 0.961, 1.0); // #4C9BF5
 pub const CLAUDE_ORANGE: Rgba = Rgba(0.851, 0.467, 0.341, 1.0); // #D97757
+
+const ALERT_MARK: Rgba = Rgba(0.12, 0.12, 0.12, 1.0);
 
 /// One account's numbers.
 pub struct Row {
@@ -62,6 +68,8 @@ pub struct Row {
     /// A change being animated: the values before it (5h, week, Fable) and progress 0 to 1.
     pub roll: Option<([Option<f64>; 3], f32)>,
     pub stale: bool,
+    /// The numbers missed an update: show the warning triangle.
+    pub outdated: bool,
 }
 
 /// Most accounts that fit in one column.
@@ -73,6 +81,8 @@ pub struct Model {
     /// One per account, laid out top to bottom, then left to right.
     pub rows: Vec<Row>,
     pub hover: bool,
+    /// Waiting to be dragged: a colored background says so.
+    pub moving: bool,
     pub dark: bool,
     /// Show what's left (100 - used) instead of what's used.
     pub show_left: bool,
@@ -217,7 +227,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
     let s = |v: f32| (v * scale).round() as i32;
     // Vertical lines are sized as on a 32 px tall taskbar.
     let mut h = if vertical { s(32.0) } else { h };
-    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false }];
+    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false, outdated: false }];
     let rows: &[Row] = if m.rows.is_empty() { &empty } else { &m.rows };
     // Vertical: every account in one column, one line per limit.
     let rows_per_col = if vertical { rows.len() } else { m.rows_per_col.clamp(1, MAX_ROWS_PER_COLUMN) };
@@ -296,6 +306,12 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         let pad_l = s(8.0);
         let icon = if m.hide_icon { 0 } else { s(m.icon_size as f32).min(h) };
         let gap_icon = if m.hide_icon { 0 } else { s(7.0) };
+        // Out-of-date triangle: a badge on the icon's corner, or without the icon
+        // beside each outdated row (vertical: one in the icon's place).
+        let any_outdated = rows.iter().any(|r| r.outdated);
+        let lone_tri = s(m.font_size as f32).min(row_h as i32 - s(2.0)).max(1);
+        let mut tris: Vec<(i32, i32, i32)> = Vec::new(); // x, y, size
+        let top_tri = vertical && m.hide_icon && any_outdated;
         let gap_lv = if m.hide_labels { 0 } else { s(5.0) };
         let gap_div = s(10.0);
         let div_w = s(1.0).max(1);
@@ -306,7 +322,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         let mut icon_x = x;
         let pad_v = s(6.0);
         // Vertical: the icon gets a line of its own, then each limit one line.
-        let mut y = pad_v + if icon > 0 { icon + pad_v } else { 0 };
+        let mut y = pad_v + if icon > 0 { icon + pad_v } else if top_tri { lone_tri + s(2.0) } else { 0 };
         let line_h = ((font_px as f32 * 1.6).round() as i32).max(ring_d + s(4.0));
         let mut hlines = Vec::new();
         if !vertical {
@@ -341,6 +357,13 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                 for g in 0..groups {
                     value_w[g] = value_w[g].max(measure(&v[g], if inside { f_small } else { f_value }));
                 }
+            }
+            if !vertical && m.hide_icon && col.iter().any(|r| r.outdated) {
+                for (ri, _) in col.iter().enumerate().filter(|(_, r)| r.outdated) {
+                    let (y0, y1) = row_band(ri);
+                    tris.push((x, y0 + (y1 - y0 - lone_tri) / 2, lone_tri));
+                }
+                x += lone_tri + s(6.0);
             }
             let mut group_x = vec![pad_l; groups];
             let mut div_x = vec![0; groups];
@@ -546,12 +569,13 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
 
         // Hover pill (rounded rect, like taskbar buttons).
         let (top, bottom) = (s(4.0) as f32, (h - s(4.0)) as f32);
-        if m.hover {
+        if m.hover || m.moving {
+            let fill = if m.moving { Rgba(CLAUDE_ORANGE.0, CLAUDE_ORANGE.1, CLAUDE_ORANGE.2, 0.35) } else { pal.hover };
             let r = s(4.0) as f32;
             for y in 0..h {
                 for xx in 0..w {
                     let cov = rounded_rect_cov(xx as f32 + 0.5, y as f32 + 0.5, 0.0, top, w as f32, bottom, r);
-                    over(&mut buf, (y * w + xx) as usize, pal.hover, cov);
+                    over(&mut buf, (y * w + xx) as usize, fill, cov);
                 }
             }
         }
@@ -595,11 +619,37 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
 
         // Claude mark.
         let iy = if vertical { pad_v } else { (h - icon) / 2 };
-        let mark = if m.pixel_icon { draw_pixel_mark(icon) } else { draw_mark(icon) };
+        let mut mark = if m.pixel_icon { draw_pixel_mark(icon) } else { draw_mark(icon) };
+        if icon > 0 && any_outdated {
+            // On the icon's bottom right corner, with a gap cut out of the icon around it.
+            let size = (icon as f32 * 0.68).round() as i32;
+            let off = icon - size + s(2.0);
+            for y in 0..icon {
+                for xx in 0..icon {
+                    let d = warning_dist((xx - off) as f32 + 0.5, (y - off) as f32 + 0.5, size as f32);
+                    mark[(y * icon + xx) as usize] *= (d - 1.25 * scale + 0.5).clamp(0.0, 1.0);
+                }
+            }
+            tris.push((icon_x + off, iy + off, size));
+        } else if top_tri {
+            tris.push(((w - lone_tri) / 2, pad_v, lone_tri));
+        }
         for y in 0..icon {
             for xx in 0..icon {
                 let cov = mark[(y * icon + xx) as usize];
                 over(&mut buf, ((iy + y) * w + icon_x + xx) as usize, dim(all_stale, CLAUDE_ORANGE), cov);
+            }
+        }
+
+        // Out-of-date triangles, never dimmed.
+        for &(tx, ty, size) in &tris {
+            for (i, (tri, bang)) in draw_warning(size).into_iter().enumerate() {
+                let (px, py) = (tx + i as i32 % size, ty + i as i32 / size);
+                if (0..w).contains(&px) && (0..h).contains(&py) {
+                    let at = (py * w + px) as usize;
+                    over(&mut buf, at, pal.alert, tri);
+                    over(&mut buf, at, ALERT_MARK, bang);
+                }
             }
         }
 
@@ -652,6 +702,46 @@ fn rounded_rect_cov(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, rad: f32) ->
     let cy = y.clamp(t + rad, b - rad);
     let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - rad;
     (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Signed distance from a point to a rounded, upward triangle filling a `size` box.
+fn warning_dist(x: f32, y: f32, size: f32) -> f32 {
+    let rad = size * 0.12;
+    // Corners of the triangle that, grown by `rad`, reaches the box's edges.
+    let (top, bottom) = (size * 0.06 + rad, size * 0.96 - rad);
+    let c = [(size / 2.0, top), (size - rad, bottom), (rad, bottom)];
+    let mut dist = f32::MAX;
+    let mut inside = true;
+    for i in 0..3 {
+        let ((ax, ay), (bx, by)) = (c[i], c[(i + 1) % 3]);
+        let (ex, ey, px, py) = (bx - ax, by - ay, x - ax, y - ay);
+        let t = ((px * ex + py * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        dist = dist.min((px - ex * t).hypot(py - ey * t));
+        inside &= ex * py - ey * px >= 0.0;
+    }
+    (if inside { -dist } else { dist }) - rad
+}
+
+/// Warning triangle: per pixel, coverage of the triangle and of its exclamation mark.
+fn draw_warning(size: i32) -> Vec<(f32, f32)> {
+    const SS: i32 = 4; // supersampling
+    let n = size as f32;
+    let half = (n * 0.065).max(0.6);
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for i in 0..size * size {
+        let (mut tri, mut bang) = (0, 0);
+        for k in 0..SS * SS {
+            let x = (i % size) as f32 + ((k % SS) as f32 + 0.5) / SS as f32;
+            let y = (i / size) as f32 + ((k / SS) as f32 + 0.5) / SS as f32;
+            tri += (warning_dist(x, y, n) <= 0.0) as i32;
+            let bar = (n * 0.36..n * 0.64).contains(&y);
+            let dot = (n * 0.72..n * 0.72 + 2.0 * half).contains(&y);
+            bang += ((x - n / 2.0).abs() <= half && (bar || dot)) as i32;
+        }
+        let q = |v: i32| v as f32 / (SS * SS) as f32;
+        out.push((q(tri), q(bang)));
+    }
+    out
 }
 
 /// Pixel-art mark (Claude Code's little creature), as wide as the asterisk.
