@@ -18,7 +18,7 @@ One small file (~450 KB). No installer, nothing else to download.
 - Always visible in the taskbar, not hidden in the tray.
 - Tiny: about 5 MB of memory and near-zero CPU.
 - Turns orange above 75% and red above 95%, like Claude Code.
-- Hover for reset times and details.
+- Hover for reset times and details, or show them next to each number as a time or a countdown.
 - Follows your light or dark Windows theme.
 - Multiple Claude Code accounts at once.
 - Customizable size, icon, labels and rings.

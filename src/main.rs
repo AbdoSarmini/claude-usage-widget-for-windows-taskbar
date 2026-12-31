@@ -66,6 +66,9 @@ const ID_FAKE_DATA: usize = 23;
 const ID_MOVE: usize = 24;
 const ID_RESET_POS: usize = 25;
 const ID_SOLID_BG: usize = 26;
+const ID_SHOW_RESETS: usize = 27; // reset times as clock times
+const ID_RESET_COUNTDOWN: usize = 28; // reset times as countdowns
+const ID_RESET_HIDE: usize = 29;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -143,8 +146,8 @@ struct RenderKey {
     hover: bool,
     moving: bool,
     backdrop: Option<backdrop::Rgb>,
-    /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll.
-    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>)>,
+    /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll, reset times.
+    rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>, [Option<String>; 3])>,
     show_left: bool,
     font_size: u32,
     icon_size: u32,
@@ -279,6 +282,10 @@ struct State {
     hide_fable: bool,
     /// Accounts stacked in each column of the widget.
     rows_per_col: u32,
+    /// Draw each limit's reset time after its value.
+    show_resets: bool,
+    /// Reset times as "in 2h 10m" instead of "15:00".
+    reset_countdown: bool,
     /// Dev only: random usage instead of the API.
     fake_data: bool,
     /// Dev only: the tooltip shown while hovering a menu item.
@@ -301,7 +308,7 @@ thread_local! {
         solid_bg: false, taskbar_bg: None, color_tries: 0, color_for: (0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pressed: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
-        fake_data: false, menu_tip: null_mut(),
+        show_resets: false, reset_countdown: false, fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
     });
 }
@@ -398,6 +405,8 @@ fn main() {
             s.hide_five = read_setting("HideFiveHour") == Some(1);
             s.hide_week = read_setting("HideWeekly") == Some(1);
             s.hide_fable = read_setting("HideFable") == Some(1);
+            s.show_resets = read_setting("ShowResetTimes") == Some(1);
+            s.reset_countdown = read_setting("ResetCountdown") == Some(1);
             s.fake_data = DEV && read_setting("FakeData") == Some(1);
             s.cswap = find_cswap();
             s.rows_per_col = read_setting("AccountsPerColumn")
@@ -624,6 +633,20 @@ fn ensure_widget() {
                         }),
                         stale: a.is_stale(),
                         outdated: a.is_outdated(s.interval),
+                        // Not drawn on vertical taskbars, so leave them out of the render key too.
+                        resets: if s.show_resets && !vertical {
+                            // Countdown ("in 2h 10m"), or the clock time: time only for
+                            // the 5-hour limit, day and time for weekly ones, in the Windows language.
+                            let n = now();
+                            let at = |l: Option<api::Limit>, with_day: bool| {
+                                l.and_then(|l| l.resets_at).filter(|&t| t > n).map(|t| {
+                                    if s.reset_countdown { format!("in {}", countdown(t - n)) } else { local_time(t, with_day) }
+                                })
+                            };
+                            [at(u.five_hour, false), at(u.weekly, true), at(u.fable, true)]
+                        } else {
+                            [None, None, None]
+                        },
                     }
                 })
                 .collect();
@@ -647,7 +670,7 @@ fn ensure_widget() {
                     .iter()
                     .map(|r| {
                         let pct = |v: Option<f64>| v.map(|p| p.round() as i64);
-                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.outdated, r.roll.map(|(_, t)| (t * 1000.0) as u32))
+                        (pct(r.five), pct(r.week), pct(r.fable), r.stale, r.outdated, r.roll.map(|(_, t)| (t * 1000.0) as u32), r.resets.clone())
                     })
                     .collect(),
                 show_left: s.show_left,
@@ -1638,6 +1661,11 @@ unsafe fn show_menu() {
     AppendMenuW(custom, tick(ID_HIDE_LABELS), ID_HIDE_LABELS, w!("Hide labels"));
     AppendMenuW(custom, tick(ID_HIDE_PERCENT), ID_HIDE_PERCENT, w!("Hide % symbol"));
     AppendMenuW(custom, tick(ID_SOLID_BG), ID_SOLID_BG, w!("Solid background"));
+    let resets = CreatePopupMenu();
+    AppendMenuW(resets, tick(ID_RESET_HIDE), ID_RESET_HIDE, w!("Hide"));
+    AppendMenuW(resets, tick(ID_SHOW_RESETS), ID_SHOW_RESETS, w!("Time (15:00)"));
+    AppendMenuW(resets, tick(ID_RESET_COUNTDOWN), ID_RESET_COUNTDOWN, w!("Countdown (in 2h 10m)"));
+    AppendMenuW(custom, MF_POPUP, resets as usize, w!("Reset times"));
     let limits = CreatePopupMenu();
     AppendMenuW(limits, tick(ID_HIDE_FIVE), ID_HIDE_FIVE, w!("5-hour"));
     AppendMenuW(limits, tick(ID_HIDE_WEEK), ID_HIDE_WEEK, w!("Weekly"));
@@ -1760,6 +1788,9 @@ fn setting_checked(id: usize) -> Option<bool> {
     with(|s| {
         Some(match id {
             ID_SHOW_LEFT => s.show_left,
+            ID_SHOW_RESETS => s.show_resets && !s.reset_countdown,
+            ID_RESET_COUNTDOWN => s.show_resets && s.reset_countdown,
+            ID_RESET_HIDE => !s.show_resets,
             ID_RINGS => s.rings,
             ID_RING_TEXT => s.ring_text,
             ID_RING_COLOR_ONLY => s.ring_color_only,
@@ -1807,6 +1838,21 @@ fn apply_setting(id: usize) -> bool {
                 s.show_left
             });
             write_setting("ShowRemaining", on as u32);
+            ensure_widget();
+        }
+        id @ (ID_SHOW_RESETS | ID_RESET_COUNTDOWN | ID_RESET_HIDE) => {
+            let (show, countdown) = (id != ID_RESET_HIDE, id == ID_RESET_COUNTDOWN);
+            with(|s| {
+                s.show_resets = show;
+                // Hiding keeps the chosen style for when they are shown again.
+                if show {
+                    s.reset_countdown = countdown;
+                }
+            });
+            write_setting("ShowResetTimes", show as u32);
+            if show {
+                write_setting("ResetCountdown", countdown as u32);
+            }
             ensure_widget();
         }
         ID_RINGS => {
