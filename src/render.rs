@@ -81,6 +81,8 @@ pub struct Model {
     /// One per account, laid out top to bottom, then left to right.
     pub rows: Vec<Row>,
     pub hover: bool,
+    /// Waiting to be dragged: a colored background says so.
+    pub moving: bool,
     pub dark: bool,
     /// Show what's left (100 - used) instead of what's used.
     pub show_left: bool,
@@ -558,12 +560,13 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
 
         // Hover pill (rounded rect, like taskbar buttons).
         let (top, bottom) = (s(4.0) as f32, (h - s(4.0)) as f32);
-        if m.hover {
+        if m.hover || m.moving {
+            let fill = if m.moving { Rgba(CLAUDE_ORANGE.0, CLAUDE_ORANGE.1, CLAUDE_ORANGE.2, 0.35) } else { pal.hover };
             let r = s(4.0) as f32;
             for y in 0..h {
                 for xx in 0..w {
                     let cov = rounded_rect_cov(xx as f32 + 0.5, y as f32 + 0.5, 0.0, top, w as f32, bottom, r);
-                    over(&mut buf, (y * w + xx) as usize, pal.hover, cov);
+                    over(&mut buf, (y * w + xx) as usize, fill, cov);
                 }
             }
         }
