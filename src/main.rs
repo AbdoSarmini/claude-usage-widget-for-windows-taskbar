@@ -491,8 +491,6 @@ fn backoff_secs(interval: u32, rate_limited: u32, retry_after: Option<u64>) -> u
 
 // ---------- widget ----------
 
-/// Creates the widget inside the taskbar if needed, positions it just left of
-/// the tray area, and redraws it when anything visible changed.
 /// The taskbar's geometry, in screen pixels.
 struct Bar {
     rect: RECT,
@@ -547,6 +545,8 @@ fn offset_at(start: i32, room: i32, size: i32, scale: f32) -> u32 {
     ((px as f32 / scale).round() as u32).min(MAX_TRAY_OFFSET)
 }
 
+/// Creates the widget inside the taskbar if needed, positions it, and redraws it
+/// when anything visible changed.
 fn ensure_widget() {
     unsafe {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), null());
