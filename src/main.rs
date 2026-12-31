@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod api;
+mod backdrop;
 mod http;
 mod render;
 mod update;
@@ -36,6 +37,7 @@ const T_ROLL: usize = 5; // animation frames while numbers roll
 /// How long a changed number rolls.
 const ROLL_SECS: f32 = 0.45;
 const T_TICK: usize = 3; // refreshes tooltip countdowns
+const T_COLOR: usize = 6; // one-shot: read the taskbar's color for the solid background
 const T_UPDATE: usize = 4; // one-shot: next check for a new release
 const T_FETCH_BASE: usize = 1000; // + account id, one-shot: that account's next fetch
 
@@ -63,6 +65,7 @@ const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
 const ID_MOVE: usize = 24;
 const ID_RESET_POS: usize = 25;
+const ID_SOLID_BG: usize = 26;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -116,6 +119,16 @@ const MAX_TRAY_OFFSET: u32 = 20_000;
 /// The pointer has to move this far (pixels) before a press counts as a drag.
 const DRAG_THRESHOLD: i32 = 4;
 
+/// Wait after a change before reading the taskbar's color, and between two readings
+/// that check it has settled.
+const COLOR_SETTLE_MS: u32 = 1000;
+/// Wait before another try when the taskbar was covered or the reading was unclear.
+const COLOR_RETRY_MS: u32 = 5000;
+/// Most readings per change, so an animated background can't keep them going.
+const COLOR_TRIES: u32 = 5;
+/// The widget has to move this far (pixels) for the color to be read again.
+const COLOR_MOVE: i32 = 40;
+
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
@@ -129,6 +142,7 @@ struct RenderKey {
     dark: bool,
     hover: bool,
     moving: bool,
+    backdrop: Option<backdrop::Rgb>,
     /// Per account: rounded 5-hour %, weekly %, Fable %, stale, outdated, roll.
     rows: Vec<(Option<i64>, Option<i64>, Option<i64>, bool, bool, Option<u32>)>,
     show_left: bool,
@@ -218,6 +232,14 @@ struct State {
     dark: bool,
     rendered: Option<RenderKey>,
     pos: (i32, i32, i32, i32),
+    /// Paint the taskbar's color behind the widget.
+    solid_bg: bool,
+    /// That color, once read.
+    taskbar_bg: Option<backdrop::Rgb>,
+    /// Readings left before giving up until the next change.
+    color_tries: u32,
+    /// The bar's thickness, DPI and the widget's start when a reading was last asked for.
+    color_for: (i32, u32, i32),
     /// Seconds between usage fetches.
     interval: u32,
     /// Show what's left instead of what's used.
@@ -276,6 +298,7 @@ thread_local! {
         ctl: null_mut(), widget: null_mut(), tip: null_mut(), taskbar: null_mut(),
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
+        solid_bg: false, taskbar_bg: None, color_tries: 0, color_for: (0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, tray_offset: None, moving: false, drag: None, pressed: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
@@ -362,6 +385,7 @@ fn main() {
             s.hide_percent = read_setting("HidePercent") == Some(1);
             s.on_left = read_setting("OnLeft") == Some(1);
             s.tray_offset = read_setting("TrayOffset").filter(|v| *v <= MAX_TRAY_OFFSET);
+            s.solid_bg = read_setting("SolidBackground") == Some(1);
             s.pixel_icon = read_setting("PixelIcon") == Some(1);
             s.rings = read_setting("Rings") == Some(1);
             s.ring_text = read_setting("RingText") == Some(1);
@@ -386,6 +410,8 @@ fn main() {
             }
         });
         ensure_widget();
+        color_changed();
+        read_color();
         SetTimer(ctl, T_LAYOUT, 1000, None);
         SetTimer(ctl, T_TICK, 30_000, None);
         SetTimer(ctl, T_UPDATE, UPDATE_FIRST_CHECK_MS, None);
@@ -605,6 +631,10 @@ fn ensure_widget() {
             // on its own once every loaded account says so.
             let mut loaded = s.accounts.iter().filter_map(|a| a.usage).peekable();
             let hide_five = s.hide_five || (loaded.peek().is_some() && loaded.all(|u| !u.has_five_hour));
+            let backdrop = s.solid_bg.then(|| {
+                // Until a reading lands, the stock taskbar grays.
+                s.taskbar_bg.unwrap_or(if s.dark { [0x20; 3] } else { [0xF3; 3] })
+            });
             let key = RenderKey {
                 h,
                 vertical,
@@ -612,6 +642,7 @@ fn ensure_widget() {
                 dark: s.dark,
                 hover: s.hover,
                 moving: s.moving,
+                backdrop,
                 rows: rows
                     .iter()
                     .map(|r| {
@@ -640,6 +671,10 @@ fn ensure_widget() {
                 rows,
                 hover: s.hover,
                 moving: s.moving,
+                backdrop: backdrop.map(|c| {
+                    let f = |i: usize| c[i] as f32 / 255.0;
+                    render::Rgba(f(0), f(1), f(2), 1.0)
+                }),
                 dark: s.dark,
                 show_left: s.show_left,
                 font_size: s.font_size,
@@ -691,7 +726,68 @@ fn ensure_widget() {
             SetWindowPos(widget, HWND_TOP, pos.0, pos.1, pos.2, pos.3,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        // The bar's tint can vary along its length.
+        let start = if vertical { pos.1 } else { pos.0 };
+        let (th, tdpi, tstart) = with(|s| s.color_for);
+        if (th, tdpi) != (h, dpi) || (start - tstart).abs() >= COLOR_MOVE {
+            color_changed();
+        }
     }
+}
+
+/// The taskbar's color may have changed: read it soon, once it has settled.
+fn color_changed() {
+    let ctl = with(|s| {
+        let k = s.rendered.as_ref();
+        let start = if k.is_some_and(|k| k.vertical) { s.pos.1 } else { s.pos.0 };
+        s.color_for = k.map_or((0, 0, 0), |k| (k.h, k.dpi, start));
+        s.color_tries = COLOR_TRIES;
+        s.solid_bg.then_some(s.ctl)
+    });
+    if let Some(ctl) = ctl {
+        unsafe { SetTimer(ctl, T_COLOR, COLOR_SETTLE_MS, None) };
+    }
+}
+
+/// Reads the taskbar's color, until two readings in a row agree. Never reads the screen
+/// with "Solid background" off, or while something covers the taskbar.
+unsafe fn read_color() {
+    let (ctl, on, taskbar, pos, dragging, none_yet) =
+        with(|s| (s.ctl, s.solid_bg, s.taskbar, s.pos, s.drag.is_some(), s.taskbar_bg.is_none()));
+    KillTimer(ctl, T_COLOR);
+    if !on {
+        return;
+    }
+    let reading = if dragging || taskbar.is_null() || pos.2 == 0 {
+        backdrop::Reading::Covered
+    } else {
+        let bar = measure_bar(taskbar);
+        let (start, size) = if bar.vertical { (pos.1, pos.3) } else { (pos.0, pos.2) };
+        // Past the thin line on the bar's edge, before the buttons begin.
+        let edge = (2.0 * bar.scale).round() as i32;
+        backdrop::read(taskbar, bar.rect, bar.vertical, start, start + size, edge, none_yet)
+    };
+    let again = with(|s| match reading {
+        // Doesn't use up a try: a fullscreen app can run for hours, and this is cheap.
+        backdrop::Reading::Covered => Some(COLOR_RETRY_MS),
+        backdrop::Reading::Unclear => {
+            s.color_tries = s.color_tries.saturating_sub(1);
+            (s.color_tries > 0).then_some(COLOR_RETRY_MS)
+        }
+        backdrop::Reading::Color(c) => {
+            s.color_tries = s.color_tries.saturating_sub(1);
+            if s.taskbar_bg.is_some_and(|old| backdrop::near(old, c, 1)) {
+                None
+            } else {
+                s.taskbar_bg = Some(c);
+                (s.color_tries > 0).then_some(COLOR_SETTLE_MS)
+            }
+        }
+    });
+    if let Some(ms) = again {
+        SetTimer(ctl, T_COLOR, ms, None);
+    }
+    ensure_widget();
 }
 
 /// The pointer's position along the bar, in screen pixels.
@@ -1541,6 +1637,7 @@ unsafe fn show_menu() {
     AppendMenuW(custom, tick(ID_ROLL), ID_ROLL, w!("Roll numbers when they change"));
     AppendMenuW(custom, tick(ID_HIDE_LABELS), ID_HIDE_LABELS, w!("Hide labels"));
     AppendMenuW(custom, tick(ID_HIDE_PERCENT), ID_HIDE_PERCENT, w!("Hide % symbol"));
+    AppendMenuW(custom, tick(ID_SOLID_BG), ID_SOLID_BG, w!("Solid background"));
     let limits = CreatePopupMenu();
     AppendMenuW(limits, tick(ID_HIDE_FIVE), ID_HIDE_FIVE, w!("5-hour"));
     AppendMenuW(limits, tick(ID_HIDE_WEEK), ID_HIDE_WEEK, w!("Weekly"));
@@ -1670,6 +1767,7 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_ROLL => s.roll,
             ID_HIDE_LABELS => s.hide_labels,
             ID_HIDE_PERCENT => s.hide_percent,
+            ID_SOLID_BG => s.solid_bg,
             ID_FAKE_DATA => s.fake_data,
             ID_ON_LEFT => s.on_left && s.tray_offset.is_none(),
             // Ticked limits are shown.
@@ -1800,6 +1898,17 @@ fn apply_setting(id: usize) -> bool {
             write_setting("FakeData", on as u32);
             // Switch sources right away instead of at the next timer.
             start_fetch_all();
+        }
+        ID_SOLID_BG => {
+            let on = with(|s| {
+                s.solid_bg = !s.solid_bg;
+                s.taskbar_bg = None;
+                s.solid_bg
+            });
+            write_setting("SolidBackground", on as u32);
+            color_changed();
+            unsafe { read_color() };
+            ensure_widget();
         }
         ID_HIDE_PERCENT => {
             let on = with(|s| {
@@ -1948,6 +2057,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     KillTimer(hwnd, T_UPDATE);
                     start_update_check(false);
                 }
+                T_COLOR => read_color(),
                 T_TICK => {
                     update_tooltip();
                     // A window just reset: fetch now instead of waiting.
@@ -2004,9 +2114,22 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            with(|s| s.dark = system_dark());
+            let dark = system_dark();
+            with(|s| {
+                // The old theme's color would make the new text hard to read.
+                if s.dark != dark {
+                    s.taskbar_bg = None;
+                }
+                s.dark = dark;
+            });
+            color_changed();
             ensure_widget();
             0
+        }
+        // The accent color, or the screens, changed.
+        WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
+            color_changed();
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_POWERBROADCAST => {
             if wp as u32 == PBT_APMRESUMEAUTOMATIC {
@@ -2025,6 +2148,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // Explorer restarted: our old widget died with the old taskbar.
             with(|s| s.widget = null_mut());
             ensure_widget();
+            color_changed();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

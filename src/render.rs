@@ -114,6 +114,9 @@ pub struct Model {
     pub hide_fable: bool,
     /// Accounts stacked per column (1 to MAX_ROWS_PER_COLUMN); more start a new column.
     pub rows_per_col: usize,
+    /// "Solid background": the taskbar's color, painted behind everything so app
+    /// buttons under the widget can't show through.
+    pub backdrop: Option<Rgba>,
 }
 
 pub struct Frame {
@@ -545,6 +548,19 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
 
         // Compose (premultiplied floats).
         let mut buf = vec![[0f32; 4]; n];
+        // The solid background is square, and leaves out the bar's edges: the taskbar
+        // draws a thin line there, and buttons don't reach it.
+        if let Some(c) = m.backdrop {
+            let line = s(1.0);
+            for y in 0..h {
+                for xx in 0..w {
+                    let (across, size) = if vertical { (xx, w) } else { (y, h) };
+                    if (line..size - line).contains(&across) {
+                        buf[(y * w + xx) as usize] = [c.2, c.1, c.0, 1.0];
+                    }
+                }
+            }
+        }
         let over = |buf: &mut [[f32; 4]], i: usize, c: Rgba, cov: f32| {
             let a = c.3 * cov;
             if a <= 0.0 {
@@ -808,4 +824,50 @@ fn draw_mark(size: i32) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(dark: bool, backdrop: Option<Rgba>) -> Model {
+        Model {
+            rows: vec![Row { five: Some(42.0), week: Some(80.0), fable: None, roll: None, stale: false, outdated: false }],
+            hover: false, moving: false, dark, show_left: false, font_size: DEFAULT_FONT_SIZE,
+            hide_icon: false, pixel_icon: false, icon_size: 18, rings: false, ring_text: false,
+            ring_color_only: false, ring_space: false, ring_margin: 2, hide_labels: false,
+            hide_percent: false, hide_five: false, hide_week: false, hide_fable: false,
+            rows_per_col: 2, backdrop,
+        }
+    }
+
+    /// Opaque except for the bar's edges, and as see-through as before without it.
+    #[test]
+    fn solid_background() {
+        for (scale, line) in [(1.0, 1), (1.25, 1), (1.5, 2), (2.0, 2)] {
+            for vertical in [false, true] {
+                for dark in [false, true] {
+                    let bar = (48.0 * scale) as i32;
+                    let draw = |b| render(&model(dark, b), bar, scale, vertical.then_some(bar));
+                    let (on, off) = (draw(Some(Rgba(1.0, 0.0, 1.0, 1.0))), draw(None));
+                    assert_eq!((on.w, on.h), (off.w, off.h));
+                    let px = |f: &Frame, x: i32, y: i32| f.px[(y * f.w + x) as usize];
+                    for y in 0..on.h {
+                        for x in 0..on.w {
+                            let (across, size) = if vertical { (x, on.w) } else { (y, on.h) };
+                            let a = px(&on, x, y)[3];
+                            // Vertical text shrinks to fit, and the clear edge with it.
+                            if across < 1 || across >= size - 1 {
+                                assert_eq!(px(&on, x, y), px(&off, x, y));
+                            } else if (line..size - line).contains(&across) {
+                                assert_eq!(a, 255, "{scale} {vertical} {x},{y}");
+                            }
+                        }
+                    }
+                    assert_eq!(px(&on, line, on.h / 2), [255, 0, 255, 255]);
+                    assert!(px(&off, line, off.h / 2)[3] <= 1);
+                }
+            }
+        }
+    }
 }

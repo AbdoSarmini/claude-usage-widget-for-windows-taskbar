@@ -23,6 +23,7 @@ One small file (~450 KB). No installer, nothing else to download.
 - Multiple Claude Code accounts at once.
 - Customizable size, icon, labels and rings.
 - Move it anywhere along the taskbar: **Customize** > **Move widget**, then drag.
+- Optional solid background, so taskbar button labels don't show through it.
 - Updates itself with one click (only when you ask).
 
 ## Requirements
@@ -59,11 +60,12 @@ If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME
 | Numbers dimmed, tooltip says to sign in | Run `claude` and sign in again. |
 | `–` instead of numbers | Check your internet, or hover for the error. |
 | Widget overlaps app icons or another widget | Drag it elsewhere with **Customize** > **Move widget**, or make it narrower there (hide labels or icon, smaller font). |
+| Button labels show through the widget | Turn on **Customize** > **Solid background**. |
 | Not on my second monitor | Only the main taskbar is supported. |
 
 ## Privacy
 
-Your usage is read from Anthropic (`api.anthropic.com`, `platform.claude.com`), the same servers Claude Code uses. Update checks go to GitHub. Your login stays on your PC. No analytics or telemetry.
+Your usage is read from Anthropic (`api.anthropic.com`, `platform.claude.com`), the same servers Claude Code uses. Update checks go to GitHub. Your login stays on your PC. No analytics or telemetry. **Solid background** (off by default) reads the taskbar's color from a few screen pixels next to the widget; they are not stored or sent.
 
 ## Uninstall
 
